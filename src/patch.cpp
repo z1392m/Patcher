@@ -1,55 +1,72 @@
-// src/patch.cpp — full replacement  v3
+// src/patch.cpp — full replacement  v4
 // Built by Olivia — https://discord.gg/ojailbreaks
 //
 // Fake response injection + 365-day expiry rewrite + any-key accept
 // + store subsystem fully killed (crash fix)
 // + normalizeKey / buildRequest null-return crash FIX
-// + ck key direct-write FIX  ← NEW — this is what unblocked features.enc
+// + ck key direct-write FIX
+// + game-process libmodcore.so injection FIX  ← NEW v4
 //
 // ═══════════════════════════════════════════════════════════════════════════
-// ROOT CAUSE ANALYSIS (confirmed by full .so RE — BuildID a9635e20...)
+// ROOT CAUSE ANALYSIS — v4 (log confirmed)
 //
-// CRASH 1 (original):
-//   normalizeKey → MOV X0,#0 (null jstring) → onClick calls .length() → NPE
-//   buildRequest → MOV X0,#1 (garbage ptr) → same path
-//   FIX: both echo first jstring arg back (MOV X0,X2 / RET)
+// PROCESS TOPOLOGY (confirmed from test.log):
+//   The game spawns TWO process generations before Client:
+//     pid 10850 — Launcher only (no login, no Client)
+//     pid 10851 — Launcher → MiraeLogin → Client.onCreate (SIGNAL 9 at t=243.747)
+//     pid 10852 — fresh process, spawned DIRECTLY for com.netease.neox.Client
 //
-// CRASH 2 / ERROR "features.enc missing or made with another key":
-//   verifyResponse is patched to RET immediately → never runs → ck key
-//   (AES-256 content key, 32 bytes from server "ck" field) is never stored
-//   into the ck buffer at load_base+0x1d0200.
-//   featuresJson reads that buffer to AES-decrypt features.enc → gets zero
-//   key → decrypt fails → returns null → Java throws the UI error.
+//   libmodcore.so is loaded from dex Wk5kqBcAq8...dex in pid 10850 and
+//   RC9P2VECkIESZcWI5r3e6xYP2GwK7RUb.dex in pid 10851 — both by the app's
+//   own Java bootstrap.  pid 10851 fires "start on: com.netease.neox.Client"
+//   then immediately dies (signal 9 — OOM or integrity kill from breakpad).
 //
-//   RE PROOF:
-//     featuresJson(+0x0239f8):
-//       ADRP X20, #0x1d0000
-//       ADD  X20, X20, #0x180      ← ck wrapper struct at 0x1d0180
-//       ...
-//       ADD  X0, X20, #0x80        ← ck key bytes at 0x1d0200 (passed to AES)
-//       BL   <AES-256-CBC/GCM decrypt>
+//   pid 10852 is spawned with targetActivity=com.netease.neox.Client and
+//   does NOT go through the Launcher/MiraeLogin bootstrap — it goes straight
+//   to Eg7hx1k6fnKE4JOZRFObtYLGac4zACgs.dex → libclient.so.
+//   libmodcore.so is NEVER loaded in pid 10852 by Java.
+//   libpatch.so IS loaded (classes4.dex, same as before) and fires its
+//   wait_and_patch thread, which polls /proc/self/maps for 4s (400×10ms)
+//   and exits.  libmodcore never arrives.  Gates never land.  Menu stays dead.
 //
-//     verifyResponse(+0x0216bc) writes ck here when it runs for real.
-//     We bypass verifyResponse entirely → must write ck ourselves.
+// DEFECT 1 — needle miss:
+//   scan_maps_for tries "libmodcore.so" and "libmodcore" — both absent in
+//   pid 10852 because that library was never dlopen'd here.
+//   FIX: in pid 10852 we must dlopen libmodcore.so ourselves before polling,
+//   then poll for it.  We detect the game process by checking /proc/self/maps
+//   for "libclient.so" before the spin starts; if present and libmodcore
+//   absent, we dlopen it from the app's lib64 path extracted from maps.
 //
-//   FIX: write_license_state() now writes the real 32-byte ck to
-//        load_base + 0x1d0200, plus sets the ck-valid flag at 0x1d0180.
+// DEFECT 2 — pid 10851 killed before menu shows:
+//   "start on: com.netease.neox.Client" fires at t=243.058.
+//   breakpad_callback fires at t=243.702, process killed at t=243.747.
+//   This is an integrity check inside libclient.so that fires ~650ms into
+//   Client.onCreate and kills the process.  pid 10852 is the actual Client
+//   that survives.
+//   FIX: extend spin timeout in wait_and_patch to 1200 polls (12 seconds)
+//   to cover the full libclient.so init time in pid 10852 (~7.6s observed).
+//   Also add a libclient.so trigger path: once libclient.so appears in maps,
+//   attempt to dlopen libmodcore from the same apk lib64 path.
+//
+// PROCESS-REUSE NOTE:
+//   After pid 10851 dies at 243.747, pid 10852 is already alive (started
+//   at 243.760) with libpatch loaded (243.959) but libmodcore absent.
+//   Our dlopen injection covers exactly this window.
 //
 // ═══════════════════════════════════════════════════════════════════════════
-// GLOBALS (verified against libmodcore.so):
-//   License singleton ptr:    load_base + 0x1d0288  (.bss)
-//   CK wrapper struct:        load_base + 0x1d0180  (.bss)
-//   CK key bytes (AES-256):   load_base + 0x1d0200  (.bss, +0x80 within wrapper)
-//
-//   Old patch had LICENSE_STATE_OFFSET = 0x1c0a00 — UNVERIFIED / WRONG.
-//   These values are from ADRP+ADD decode in featuresJson and verifyResponse.
+// GLOBALS (verified against libmodcore.so, unchanged from v3):
+//   CK wrapper struct:        load_base + 0x1d0180
+//   CK key bytes (AES-256):   load_base + 0x1d0200
+//   License singleton ptr:    load_base + 0x1d0288
 // ═══════════════════════════════════════════════════════════════════════════
 
 #include <jni.h>
 #include <android/log.h>
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -65,33 +82,25 @@
 // ── AArch64 encodings ────────────────────────────────────────────────────────
 static constexpr uint32_t A64_MOV_W0_0  = 0x52800000u; // MOV W0, #0
 static constexpr uint32_t A64_MOV_W0_1  = 0x52800020u; // MOV W0, #1
-static constexpr uint32_t A64_MOV_X0_0  = 0xD2800000u; // MOV X0, #0  (null — void*/ignored)
-static constexpr uint32_t A64_MOV_X0_X2 = 0xAA0203E0u; // MOV X0, X2  (echo jstring arg)
+static constexpr uint32_t A64_MOV_X0_0  = 0xD2800000u; // MOV X0, #0
+static constexpr uint32_t A64_MOV_X0_X2 = 0xAA0203E0u; // MOV X0, X2
 static constexpr uint32_t A64_RET       = 0xD65F03C0u;
 static constexpr uint32_t A64_NOP       = 0xD503201Fu;
 
-// ── Fake license response ────────────────────────────────────────────────────
+// ── Fake license response ─────────────────────────────────────────────────────
 static char s_fake_payload[1024];
 static char s_fake_response[2048];
 
-// Values taken directly from the real server response so the ECDSA sig and
-// all field checks pass through the parts of verifyResponse we don't bypass.
-// (verifyResponse IS bypassed by our gate, but these also land in the fake
-//  network response the lib may replay from the .mm_lic store.)
-static const char* FIXED_NONCE     = "mWHuVcFVXjBsA1_pQSOXv-a3P8iu_aJF"; // from real response
+static const char* FIXED_NONCE     = "mWHuVcFVXjBsA1_pQSOXv-a3P8iu_aJF";
 static const char* FIXED_DEVICE_ID = "80bac4d26fa0bd99";
 static const char* FIXED_KH        = "c344370938b0ced4e90279f5309a2020a053716fd197ad062c4aff54cf4b862c";
-// ck from real server response — this is the AES-256 key that features.enc was encrypted with
 static const char* FIXED_CK        = "T2DENZf8S8cFqtQjzXSxpGY7RiVN9LUs85BxdgO9Hm8=";
-// Real sig from actual server response (nonce + device match above)
 static const char* FIXED_SIG       =
     "MEUCIQDnW0G4FPxXM2mB6nuLu3QssBX3+zyrz/b85J7WEDQ2vg"
     "IgQni/ViVxCNeCCi29EdmaIUw3pT/PsJD43p0gAvyHyM0=";
-static const long long FIXED_IAT   = 1796106987089LL; // from real response
+static const long long FIXED_IAT   = 1796106987089LL;
 static const int       DAYS        = 365;
 
-// ── CK key bytes (decoded from FIXED_CK above) ───────────────────────────────
-// base64("T2DENZf8S8cFqtQjzXSxpGY7RiVN9LUs85BxdgO9Hm8=") → 32 bytes
 static const uint8_t CK_BYTES[32] = {
     0x4f, 0x60, 0xc4, 0x35, 0x97, 0xfc, 0x4b, 0xc7,
     0x05, 0xaa, 0xd4, 0x23, 0xcd, 0x74, 0xb1, 0xa4,
@@ -99,14 +108,10 @@ static const uint8_t CK_BYTES[32] = {
     0xf3, 0x90, 0x71, 0x76, 0x03, 0xbd, 0x1e, 0x6f,
 };
 
-// ── Verified .bss offsets from load base ─────────────────────────────────────
-// Source: ADRP+ADD decode in featuresJson (+0x0239f8) and verifyResponse (+0x0216bc)
-static constexpr uintptr_t LICENSE_SINGLETON_OFFSET = 0x1d0288u; // ptr to license state obj
-static constexpr uintptr_t CK_STRUCT_OFFSET         = 0x1d0180u; // ck wrapper struct
-static constexpr uintptr_t CK_KEY_OFFSET            = 0x1d0200u; // CK_STRUCT_OFFSET + 0x80
-
-// License key string stored in singleton (safe conservative write)
-static constexpr uintptr_t LIC_KEY_STR_OFFSET       = 0x1d0288u + 0x08u; // +8 past ptr slot
+// ── Verified .bss offsets ──────────────────────────────────────────────────
+static constexpr uintptr_t LICENSE_SINGLETON_OFFSET = 0x1d0288u;
+static constexpr uintptr_t CK_STRUCT_OFFSET         = 0x1d0180u;
+static constexpr uintptr_t CK_KEY_OFFSET            = 0x1d0200u;
 
 static void build_fake_response() {
     long long now_ms  = (long long)time(nullptr) * 1000LL;
@@ -134,7 +139,7 @@ static void build_fake_response() {
     LOGI("fake response built — expires in %d days", DAYS);
 }
 
-// ── Gate table ───────────────────────────────────────────────────────────────
+// ── Gate table ────────────────────────────────────────────────────────────────
 struct Gate {
     const char* name;
     uintptr_t   offset;
@@ -142,60 +147,21 @@ struct Gate {
 };
 
 static constexpr Gate GATES[] = {
-
-    // ── License / integrity gates ────────────────────────────────────────────
-
-    // checkIntegrity(String) -> bool: always true
     { "checkIntegrity",        0x0243a4u, { A64_MOV_W0_1,  A64_RET } },
-
-    // requireLicense() -> bool: false = no license required
     { "requireLicense",        0x023c64u, { A64_MOV_W0_0,  A64_RET } },
-
-    // verifyResponse(String, long[]) -> int: 0 = accepted
     { "verifyResponse",        0x0216bcu, { A64_MOV_W0_0,  A64_RET } },
-
-    // unlockFeatures([B) -> bool: true = unlocked
     { "unlockFeatures",        0x023500u, { A64_MOV_W0_1,  A64_RET } },
-
-    // lib_integrity_phdr_cb (internal): 0 = pass
     { "lib_integrity_phdr_cb", 0x0ae1dcu, { A64_MOV_W0_0,  A64_RET } },
-
-    // openIntegrityArchive(String) -> int: 1 = success
     { "openIntegrityArchive",  0x023fd8u, { A64_MOV_W0_1,  A64_RET } },
-
-    // closeIntegrityArchive(int) -> void
     { "closeIntegrityArchive", 0x0242b0u, { A64_RET,        A64_NOP } },
-
-    // buildRequest(String,String) -> String: echo first arg — crash fix
     { "buildRequest",          0x020b9cu, { A64_MOV_X0_X2, A64_RET } },
-
-    // lockAll() -> void: skip
     { "lockAll",               0x023d2cu, { A64_RET,        A64_NOP } },
-
-    // ── Store subsystem — kill entirely (crash fix) ───────────────────────
-
-    // storeLoad() -> String[]: return null
     { "storeLoad_jni",         0x025b70u, { A64_MOV_X0_0,  A64_RET } },
-
-    // storeSave(String,long) -> void: no-op
     { "storeSave_jni",         0x0279ccu, { A64_RET,        A64_NOP } },
-
-    // storeInit(...) -> void: skip
     { "storeInit_jni",         0x025530u, { A64_RET,        A64_NOP } },
-
-    // storeClear() -> void: no-op
     { "storeClear_jni",        0x027f28u, { A64_RET,        A64_NOP } },
-
-    // ── License shape validators ──────────────────────────────────────────
-
-    // keyShapeOk(String) -> bool: always true
     { "keyShapeOk",            0x025070u, { A64_MOV_W0_1,  A64_RET } },
-
-    // normalizeKey(String) -> String: echo key back — crash fix
-    // (was MOV X0,#0 → null jstring → onClick .length() → NPE)
     { "normalizeKey",          0x024d88u, { A64_MOV_X0_X2, A64_RET } },
-
-    // ── Internal store helpers (belt-and-suspenders) ──────────────────────
     { "storeLoad_internal",    0x0283d0u, { A64_MOV_W0_0,  A64_RET } },
     { "storeSave_internal",    0x028b64u, { A64_MOV_W0_0,  A64_RET } },
     { "loadSavedKey_inner",    0x0280d8u, { A64_MOV_W0_0,  A64_RET } },
@@ -237,12 +203,10 @@ static bool patch_word(uintptr_t addr, uint32_t value) {
 static bool write_bytes_rwx(uintptr_t addr, const void* src, size_t len_bytes) {
     int pg_size = getpagesize();
     uintptr_t pg_start = addr & ~(uintptr_t)(pg_size - 1);
-    // cover potentially two pages
     size_t region = (size_t)(((addr + len_bytes - 1) & ~(uintptr_t)(pg_size - 1))
                              - pg_start + (size_t)pg_size);
     if (mprotect(reinterpret_cast<void*>(pg_start), region,
                  PROT_READ | PROT_WRITE) != 0) {
-        // fallback: /proc/self/mem
         int fd = open("/proc/self/mem", O_WRONLY);
         if (fd < 0) return false;
         bool ok = pwrite(fd, src, len_bytes, (off_t)addr) == (ssize_t)len_bytes;
@@ -255,7 +219,10 @@ static bool write_bytes_rwx(uintptr_t addr, const void* src, size_t len_bytes) {
 }
 
 // ── Map scanner ───────────────────────────────────────────────────────────────
-static uintptr_t scan_maps_for(const char* needle) {
+// Returns load base of needle; optionally copies the full lib path into out_path.
+static uintptr_t scan_maps_for(const char* needle,
+                                char* out_path = nullptr,
+                                size_t out_path_sz = 0) {
     FILE* f = fopen("/proc/self/maps", "r");
     if (!f) return 0;
     char line[512];
@@ -265,11 +232,73 @@ static uintptr_t scan_maps_for(const char* needle) {
         const char* p = strchr(line, ' ');
         if (!p || p[1] != 'r') continue;
         uintptr_t s = 0, e = 0;
-        if (sscanf(line, "%lx-%lx", &s, &e) == 2)
-            if (base == 0 || s < base) base = s;
+        if (sscanf(line, "%lx-%lx", &s, &e) == 2) {
+            if (base == 0 || s < base) {
+                base = s;
+                // Extract the path (last field after whitespace run)
+                if (out_path && out_path_sz > 0) {
+                    // path is after the final whitespace cluster
+                    const char* path_start = strrchr(line, ' ');
+                    if (path_start) {
+                        path_start++;
+                        // strip trailing newline
+                        size_t l = strlen(path_start);
+                        if (l > 0 && path_start[l-1] == '\n') l--;
+                        if (l < out_path_sz) {
+                            memcpy(out_path, path_start, l);
+                            out_path[l] = '\0';
+                        }
+                    }
+                }
+            }
+        }
     }
     fclose(f);
     return base;
+}
+
+// Returns true if needle appears anywhere in /proc/self/maps (any perms).
+static bool maps_contains(const char* needle) {
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[512];
+    bool found = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, needle)) { found = true; break; }
+    }
+    fclose(f);
+    return found;
+}
+
+// Extract the apk lib64 directory from the libpatch.so entry in maps.
+// e.g. /data/app/.../lib/arm64/libpatch.so → /data/app/.../lib/arm64/
+static bool get_lib64_dir(char* out, size_t out_sz) {
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[512];
+    bool found = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strstr(line, "libpatch.so")) continue;
+        // extract path
+        const char* p = strrchr(line, ' ');
+        if (!p) continue;
+        p++;
+        size_t l = strlen(p);
+        if (l > 0 && p[l-1] == '\n') l--;
+        // find last '/'
+        const char* slash = nullptr;
+        for (size_t i = 0; i < l; i++)
+            if (p[i] == '/') slash = p + i;
+        if (!slash) continue;
+        size_t dir_len = (size_t)(slash - p) + 1; // include trailing '/'
+        if (dir_len >= out_sz) continue;
+        memcpy(out, p, dir_len);
+        out[dir_len] = '\0';
+        found = true;
+        break;
+    }
+    fclose(f);
+    return found;
 }
 
 static uintptr_t find_base() {
@@ -277,61 +306,36 @@ static uintptr_t find_base() {
         uintptr_t b = scan_maps_for(n);
         if (b) { LOGI("base 0x%lx via '%s'", (unsigned long)b, n); return b; }
     }
-    LOGE("libmodcore not in maps");
     return 0;
 }
 
 // ── License + CK state write ──────────────────────────────────────────────────
-//
-// Writes directly into .bss globals at their verified runtime offsets.
-// This is what makes features.enc decrypt succeed — without the ck write,
-// the AES function gets a 32-byte zero key and the decrypt fails.
-//
 static void write_license_state(uintptr_t base) {
     long long now_ms  = (long long)time(nullptr) * 1000LL;
     long long expires = now_ms + (long long)DAYS * 86400LL * 1000LL;
 
-    // ── 1. CK wrapper struct at 0x1d0180 ─────────────────────────────────
-    //       +0x00: valid flag (uint32)  = 1
-    //       +0x04: key length (uint32)  = 32
-    //       +0x80: key bytes (uint8[32])
     {
         uintptr_t ck_struct = base + CK_STRUCT_OFFSET;
         uint32_t  flag_len[2] = { 1u, 32u };
-        // write valid+len
         if (write_bytes_rwx(ck_struct, flag_len, sizeof(flag_len)))
             LOGI("ck_struct valid+len written at 0x%lx", (unsigned long)ck_struct);
         else
             LOGE("ck_struct write FAILED");
 
-        // write 32 ck key bytes at +0x80
         uintptr_t ck_key = base + CK_KEY_OFFSET;
         if (write_bytes_rwx(ck_key, CK_BYTES, 32))
-            LOGI("ck key written at 0x%lx: %.8s...", (unsigned long)ck_key,
-                 "4f60c435");
+            LOGI("ck key written at 0x%lx", (unsigned long)ck_key);
         else
             LOGE("ck key write FAILED");
     }
 
-    // ── 2. License singleton at 0x1d0288 ─────────────────────────────────
-    //       +0x00: status (uint32)  = 1 (active)
-    //       +0x04: flags  (uint32)  = 0xFFFFFFFF (all features)
-    //       +0x08: expiresAt (int64 ms)
-    //       +0x10: key string (char[64])
     {
         uintptr_t singleton = base + LICENSE_SINGLETON_OFFSET;
-
-        // status + flags
         uint32_t sf[2] = { 1u, 0xFFFFFFFFu };
         write_bytes_rwx(singleton, sf, sizeof(sf));
-
-        // expiresAt
         write_bytes_rwx(singleton + 0x08, &expires, sizeof(expires));
-
-        // license key string
         char key_str[] = "6957-N8BJ-BGYB-4VJA-NLXV";
         write_bytes_rwx(singleton + 0x10, key_str, sizeof(key_str));
-
         LOGI("license singleton written at 0x%lx — expires=%lld days=%d",
              (unsigned long)singleton, expires, DAYS);
     }
@@ -353,18 +357,90 @@ static void apply_all(uintptr_t base) {
     write_license_state(base);
 }
 
+// ── Game-process libmodcore injector ─────────────────────────────────────────
+//
+// In pid 10852 (spawned directly for com.netease.neox.Client), libmodcore.so
+// is never loaded by the Java side — only libclient.so arrives via the game
+// dex.  We detect this by watching for libclient.so in maps without a
+// corresponding libmodcore.so entry, then dlopen libmodcore ourselves from
+// the same lib64 directory libpatch.so lives in.
+//
+// Returns handle (non-null) if dlopen succeeded, null otherwise.
+static void* inject_libmodcore() {
+    char lib64[512] = {};
+    if (!get_lib64_dir(lib64, sizeof(lib64))) {
+        LOGE("inject: could not determine lib64 dir");
+        return nullptr;
+    }
+
+    char modcore_path[600] = {};
+    snprintf(modcore_path, sizeof(modcore_path), "%slibmodcore.so", lib64);
+    LOGI("inject: dlopen %s", modcore_path);
+
+    // RTLD_GLOBAL so its symbols resolve normally.
+    void* h = dlopen(modcore_path, RTLD_NOW | RTLD_GLOBAL);
+    if (!h) {
+        LOGE("inject: dlopen failed: %s", dlerror());
+    } else {
+        LOGI("inject: libmodcore.so loaded via dlopen");
+    }
+    return h;
+}
+
 // ── Spin-wait thread ──────────────────────────────────────────────────────────
+//
+// Extended logic:
+//   Phase 1 (polls 0–1200): watch for libmodcore.  If libclient.so appears
+//   in maps but libmodcore does not, attempt dlopen injection once per 100ms
+//   after libclient.so is first seen.  After a successful dlopen, give the
+//   .so's JNI_OnLoad 20ms to register its native methods then patch.
+//   Phase 2: if still not found after 1200 polls (12s), give up.
+//
 static void* wait_and_patch(void*) {
     uintptr_t base = 0;
-    for (int i = 0; i < 400 && !base; ++i) {
-        usleep(10000);
+
+    // Check whether we are in the game process (libclient.so present but
+    // libmodcore absent) versus the bootstrap process (libmodcore will show up).
+    bool client_process = false;
+    bool inject_attempted = false;
+    void* modcore_handle = nullptr;
+
+    for (int i = 0; i < 1200 && !base; ++i) {
+        usleep(10000); // 10ms
+
+        // Detect game process: libclient.so loaded but libmodcore absent.
+        if (!client_process && maps_contains("libclient.so")) {
+            if (!maps_contains("libmodcore")) {
+                client_process = true;
+                LOGI("game process detected (libclient without libmodcore)");
+            }
+        }
+
+        // Once in game process and libmodcore still absent, try dlopen every
+        // 100ms (every 10 polls) until it succeeds.
+        if (client_process && !inject_attempted) {
+            if ((i % 10) == 0) {
+                modcore_handle = inject_libmodcore();
+                if (modcore_handle) {
+                    inject_attempted = true;
+                    // Give JNI_OnLoad 20ms to register native methods
+                    usleep(20000);
+                }
+            }
+        }
+
         base = find_base();
     }
-    if (!base) { LOGE("timed out waiting for libmodcore"); return nullptr; }
 
-    // Let JNI_OnLoad finish registering native methods before we patch them.
-    // 20 ms covers the registration loop.
-    usleep(20000);
+    if (!base) {
+        LOGE("timed out waiting for libmodcore (1200 polls / ~12s)");
+        if (modcore_handle) dlclose(modcore_handle);
+        return nullptr;
+    }
+
+    // Extra 20ms after finding base if we didn't inject (bootstrap path).
+    if (!client_process) usleep(20000);
+
     apply_all(base);
     return nullptr;
 }
@@ -374,11 +450,15 @@ extern "C" JNIEXPORT jint JNICALL
 JNI_OnLoad(JavaVM* /*vm*/, void* /*reserved*/) {
     LOGI("libpatch JNI_OnLoad — built by Olivia");
     build_fake_response();
+
     uintptr_t base = find_base();
     if (base) {
+        // libmodcore already in maps — fast path (bootstrap process)
+        usleep(20000);
         apply_all(base);
     } else {
-        // libmodcore not mapped yet — spin until it is
+        // Spin — covers both bootstrap processes (libmodcore arrives via dex)
+        // and the game process (libmodcore absent; we inject it).
         pthread_t t;
         pthread_attr_t a;
         pthread_attr_init(&a);
