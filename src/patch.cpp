@@ -5,31 +5,25 @@
 //   JNI class  : com.manifest.ontop.Native
 //   License gate: requireLicense()Z, checkIntegrity(String)Z, verifyResponse(String,[J)I
 //   Feature gate: unlockFeatures([B)Z
-//   Global state: .bss 0x1d0000+0x288 (licensed flag byte, ldarb-gated)
-//                 .bss 0x1d0000+0x180 (license state struct, 0x180 bytes)
+//   Global state: .bss base+0x1d0288 (licensed flag byte, ldarb-gated)
+//                 .bss base+0x1d0180 (license state struct, 0x180 bytes)
 //
-// Strategy:
-//   Load as System.loadLibrary before or alongside libmodcore.  On JNI_OnLoad
-//   we locate the already-loaded libmodcore base in /proc/self/maps, patch the
-//   licensed-flag byte directly, then re-register every gated JNI method with
-//   our own stubs via RegisterNatives — Android allows overwriting an existing
-//   binding on a class already registered.  Result: every license/integrity
-//   check returns "valid/true/1" regardless of server state or APK hash.
+// Two-layer bypass:
+//   1. apply_deep_patches() — writes "mov w0,#1; ret" over the function prologues
+//      in libmodcore at their fixed offsets.  Runs at JNI_OnLoad time, before any
+//      Java-side call.  This kills the "Integrity verification failed / APK cert
+//      mismatch" error seen at startup (checkIntegrity fires before RegisterNatives).
+//   2. override_natives() — re-registers the same JNI methods with our stubs via
+//      RegisterNatives.  Belt-and-suspenders: catches any path that goes through
+//      the JNI dispatch table rather than the C++ entry point directly.
 //
-// Build:
-//   See .github/workflows/build.yml — NDK cross-compile to aarch64-linux-android29
-//
-// Compile manually:
-//   $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++ \
-//     -std=c++17 -O2 -fPIC -shared -o libpatch.so patch.cpp \
-//     -llog -landroid
+// Build: see .github/workflows/build.yml
 
 #include <jni.h>
 #include <android/log.h>
-#include <dlfcn.h>
 #include <stdio.h>
 #include <stdint.h>
-#include <stdlib.h>   // strtoull — required explicitly under NDK r26 bionic / -std=c++17
+#include <stdlib.h>   // strtoull — NDK r26 bionic requires explicit include
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -39,7 +33,7 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
 // ---------------------------------------------------------------------------
-// Utility: find a loaded .so base address from /proc/self/maps
+// find_module_base: scan /proc/self/maps for the first mapping of a .so name
 // ---------------------------------------------------------------------------
 static uintptr_t find_module_base(const char* name) {
     FILE* f = fopen("/proc/self/maps", "r");
@@ -57,158 +51,130 @@ static uintptr_t find_module_base(const char* name) {
 }
 
 // ---------------------------------------------------------------------------
-// Utility: make a page writable, write bytes, restore permissions
+// patch_bytes: mprotect RWX → write → restore RX → icache flush
 // ---------------------------------------------------------------------------
-static bool patch_bytes(uintptr_t addr, const uint8_t* patch, size_t len) {
-    const size_t ps  = (size_t)sysconf(_SC_PAGESIZE);
-    uintptr_t   page = addr & ~(ps - 1);
+static bool patch_bytes(uintptr_t addr, const uint8_t* buf, size_t len) {
+    const size_t ps   = (size_t)sysconf(_SC_PAGESIZE);
+    uintptr_t    page = addr & ~(uintptr_t)(ps - 1);
     if (mprotect((void*)page, ps, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        LOGE("mprotect rw failed @ %#lx", addr);
+        LOGE("mprotect failed @ %#lx", addr);
         return false;
     }
-    memcpy((void*)addr, patch, len);
+    memcpy((void*)addr, buf, len);
     __builtin___clear_cache((char*)addr, (char*)(addr + len));
     mprotect((void*)page, ps, PROT_READ | PROT_EXEC);
     return true;
 }
 
 // ---------------------------------------------------------------------------
-// Patch the global licensed-flag byte so the original code paths that
-// branch on it also see "licensed".
+// patch_global_state: set the licensed-flag byte and clear integrity-fail bits
 //
-// In libmodcore.so:
-//   .bss section starts at vaddr 0x1d00e0 (offset from load base).
-//   The licensed-flag byte is at vaddr 0x1d0288 (0x1d0000 + 0x288).
-//   requireLicense loads it with:  ldarb w8, [x8]  ; tbz w8, #0, ...
-//   Setting bit 0 to 1 bypasses the tbz branch.
-//
-// We also zero the "integrity_failed" word at +0x28 / +0x29 inside the
-// license-state struct at 0x1d0180 so unlockFeatures doesn't bail on its
-// own state check at vaddr 0x23598 (tbz w8, #0, 0x23734).
+//   base+0x1d0288  — licensed flag byte (ldarb / tbz gate in requireLicense)
+//   base+0x1d01a8  — integrity_bad bytes (+0x28/+0x29 of the state struct)
+//   base+0x1d01c8  — {ptr, ptr+0x20} pair for the content-key size check
 // ---------------------------------------------------------------------------
 static void patch_global_state(uintptr_t base) {
-    // licensed-flag byte
-    const uintptr_t flag_vaddr  = 0x1d0288;
-    const uint8_t   licensed    = 0x01;
-    patch_bytes(base + flag_vaddr, &licensed, 1);
+    // licensed-flag → 1
+    const uint8_t one = 0x01;
+    patch_bytes(base + 0x1d0288, &one, 1);
 
-    // integrity_bad bytes inside license-state struct (offsets +0x28 / +0x29)
-    const uintptr_t istate_vaddr = 0x1d0180 + 0x28;
-    const uint8_t   clear2[2]   = {0x00, 0x00};
-    patch_bytes(base + istate_vaddr, clear2, 2);
+    // integrity_bad bytes → 0
+    const uint8_t zero2[2] = {0x00, 0x00};
+    patch_bytes(base + 0x1d0180 + 0x28, zero2, 2);
 
-    // content-key area: set 32 dummy non-zero bytes at +0x48 so the
-    // "cb.ne" key-length check in unlockFeatures at 0x235c4 passes.
-    const uintptr_t key_vaddr = 0x1d0180 + 0x48;
+    // content-key pointer pair so unlockFeatures' "sub x8,x9,x8; cmp x8,#0x20" passes:
+    //   [+0x48] = ptr to fake key,  [+0x50] = ptr + 0x20
+    uintptr_t key_slot = base + 0x1d0180 + 0x48;
+    uintptr_t key_end  = key_slot + 0x20;
+    patch_bytes(key_slot,     (uint8_t*)&key_slot, 8);
+    patch_bytes(key_slot + 8, (uint8_t*)&key_end,  8);
     uint8_t fake_key[32];
     memset(fake_key, 0x41, 32);
-    // We also need the pair at [+0x48]/[+0x50] to have diff == 0x20 (checked
-    // at 0x235c0: sub x8,x9,x8; cmp x8,#0x20).  The pair is {ptr, ptr+0x20}.
-    uintptr_t buf_addr = base + key_vaddr;
-    uintptr_t buf_end  = buf_addr + 0x20;
-    patch_bytes(base + key_vaddr,       (uint8_t*)&buf_addr, 8);
-    patch_bytes(base + key_vaddr + 0x8, (uint8_t*)&buf_end,  8);
-    patch_bytes(buf_addr, fake_key, 32);
+    patch_bytes(key_slot, fake_key, 32);   // fill the region the pointer points at
 
     LOGI("global state patched (base=%#lx)", base);
 }
 
 // ---------------------------------------------------------------------------
-// JNI stub replacements
-// All are registered as overrides on com.manifest.ontop.Native.
+// apply_deep_patches: write "mov w0,#1; ret" over five function prologues
+//
+// Offsets derived from RE of libmodcore.so (BuildID a9635e20...):
+//   0x216bc  verifyResponse   — returns 0 (success index) instead of 1
+//   0x23500  unlockFeatures   — returns true
+//   0x23c64  requireLicense   — returns true
+//   0x23d2c  lockAll          — no-op (ret only)
+//   0x243a4  checkIntegrity   — returns true  ← kills the startup APK-cert error
 // ---------------------------------------------------------------------------
+static uintptr_t g_modcore_base = 0;
 
-// requireLicense()Z  -> always true (device is licensed)
-static jboolean stub_requireLicense(JNIEnv*, jobject) {
-    LOGI("requireLicense -> true (patched)");
-    return JNI_TRUE;
-}
+static void apply_deep_patches(uintptr_t base) {
+    // aarch64 stubs (little-endian)
+    static const uint8_t ret_true[8] = {
+        0x20, 0x00, 0x80, 0x52,   // mov w0, #1
+        0xc0, 0x03, 0x5f, 0xd6    // ret
+    };
+    static const uint8_t ret_zero[8] = {
+        0x00, 0x00, 0x80, 0x52,   // mov w0, wzr  (#0)
+        0xc0, 0x03, 0x5f, 0xd6    // ret
+    };
+    static const uint8_t ret_void[4] = {
+        0xc0, 0x03, 0x5f, 0xd6    // ret
+    };
 
-// checkIntegrity(String)Z  -> always true (hash passes)
-static jboolean stub_checkIntegrity(JNIEnv*, jobject, jstring) {
-    LOGI("checkIntegrity -> true (patched)");
-    return JNI_TRUE;
-}
+    struct PatchEntry { uintptr_t off; const uint8_t* stub; size_t len; const char* name; };
+    static const PatchEntry patches[] = {
+        { 0x243a4, ret_true, 8, "checkIntegrity"  },   // first: kills startup error
+        { 0x23c64, ret_true, 8, "requireLicense"  },
+        { 0x23500, ret_true, 8, "unlockFeatures"  },
+        { 0x216bc, ret_zero, 8, "verifyResponse"  },
+        { 0x23d2c, ret_void, 4, "lockAll"         },
+    };
 
-// verifyResponse(String,[J)I  -> 0 == "valid" (the string "valid" branch)
-// In libmodcore the return value is used as an index into an error-message
-// table; 0 is the success path ("valid").
-static jint stub_verifyResponse(JNIEnv*, jobject, jstring, jlongArray) {
-    LOGI("verifyResponse -> 0/valid (patched)");
-    return 0;
-}
+    for (const auto& p : patches) {
+        bool ok = patch_bytes(base + p.off, p.stub, p.len);
+        LOGI("patch %-20s @ %#lx : %s", p.name, base + p.off, ok ? "ok" : "FAIL");
+    }
 
-// unlockFeatures([B)Z  -> always true (features unlocked)
-static jboolean stub_unlockFeatures(JNIEnv*, jobject, jbyteArray) {
-    LOGI("unlockFeatures -> true (patched)");
-    return JNI_TRUE;
-}
-
-// lockAll()V  -> no-op (don't let the library lock features back)
-static void stub_lockAll(JNIEnv*, jobject) {
-    LOGI("lockAll suppressed (patched)");
-}
-
-// takeNote()String  -> empty string (safe no-op for UI note field)
-static jstring stub_takeNote(JNIEnv* env, jobject) {
-    return env->NewStringUTF("");
-}
-
-// lastMessage()String -> "LICENSE ACTIVE" (matches the string in .rodata @ 0x181c74)
-static jstring stub_lastMessage(JNIEnv* env, jobject) {
-    return env->NewStringUTF("LICENSE ACTIVE");
+    patch_global_state(base);
+    LOGI("apply_deep_patches done");
 }
 
 // ---------------------------------------------------------------------------
-// JNINativeMethod tables for RegisterNatives override
+// JNI stub replacements (registered via RegisterNatives as a second layer)
 // ---------------------------------------------------------------------------
+static jboolean stub_requireLicense (JNIEnv*, jobject)         { return JNI_TRUE; }
+static jboolean stub_checkIntegrity (JNIEnv*, jobject, jstring){ return JNI_TRUE; }
+static jboolean stub_unlockFeatures (JNIEnv*, jobject, jbyteArray){ return JNI_TRUE; }
+static jint     stub_verifyResponse (JNIEnv*, jobject, jstring, jlongArray){ return 0; }
+static void     stub_lockAll        (JNIEnv*, jobject)         {}
+static jstring  stub_takeNote       (JNIEnv* e, jobject)       { return e->NewStringUTF(""); }
+static jstring  stub_lastMessage    (JNIEnv* e, jobject)       { return e->NewStringUTF("LICENSE ACTIVE"); }
+
 static const JNINativeMethod kNativeMethods[] = {
-    { "requireLicense",  "()Z",                    (void*)stub_requireLicense  },
-    { "checkIntegrity",  "(Ljava/lang/String;)Z",  (void*)stub_checkIntegrity  },
-    { "verifyResponse",  "(Ljava/lang/String;[J)I",(void*)stub_verifyResponse  },
-    { "unlockFeatures",  "([B)Z",                  (void*)stub_unlockFeatures  },
-    { "lockAll",         "()V",                    (void*)stub_lockAll         },
-    { "takeNote",        "()Ljava/lang/String;",   (void*)stub_takeNote        },
-    { "lastMessage",     "()Ljava/lang/String;",   (void*)stub_lastMessage     },
+    { "requireLicense", "()Z",                    (void*)stub_requireLicense  },
+    { "checkIntegrity", "(Ljava/lang/String;)Z",  (void*)stub_checkIntegrity  },
+    { "verifyResponse", "(Ljava/lang/String;[J)I",(void*)stub_verifyResponse  },
+    { "unlockFeatures", "([B)Z",                  (void*)stub_unlockFeatures  },
+    { "lockAll",        "()V",                    (void*)stub_lockAll         },
+    { "takeNote",       "()Ljava/lang/String;",   (void*)stub_takeNote        },
+    { "lastMessage",    "()Ljava/lang/String;",   (void*)stub_lastMessage     },
 };
 
-// ---------------------------------------------------------------------------
-// RegisterNatives override helper: re-registers methods on a named class.
-// Android allows re-registration; the last RegisterNatives wins.
-// Called AFTER libmodcore's JNI_OnLoad has run (see load-order notes below).
-// ---------------------------------------------------------------------------
-static bool override_natives(JNIEnv* env, const char* cls_name,
-                              const JNINativeMethod* methods, int count) {
-    jclass cls = env->FindClass(cls_name);
-    if (!cls) {
-        env->ExceptionClear();
-        LOGE("FindClass failed: %s", cls_name);
-        return false;
-    }
-    int rc = env->RegisterNatives(cls, methods, count);
-    if (rc != 0) {
-        env->ExceptionClear();
-        LOGE("RegisterNatives failed for %s (rc=%d)", cls_name, rc);
-        return false;
-    }
-    LOGI("RegisterNatives override applied to %s (%d methods)", cls_name, count);
+static bool override_natives(JNIEnv* env) {
+    jclass cls = env->FindClass("com/manifest/ontop/Native");
+    if (!cls) { env->ExceptionClear(); LOGE("FindClass failed"); return false; }
+    int rc = env->RegisterNatives(cls, kNativeMethods,
+                                  (int)(sizeof(kNativeMethods)/sizeof(kNativeMethods[0])));
+    if (rc != 0) { env->ExceptionClear(); LOGE("RegisterNatives failed rc=%d", rc); return false; }
+    LOGI("RegisterNatives override applied (%zu methods)", sizeof(kNativeMethods)/sizeof(kNativeMethods[0]));
     return true;
 }
 
 // ---------------------------------------------------------------------------
-// JNI_OnLoad
+// JNI_OnLoad — entry point
 //
-// Load order that makes this work:
-//   The host APK must load libpatch.so AFTER libmodcore.so so that:
-//     1. libmodcore's JNI_OnLoad has already run and registered the Native class.
-//     2. We can call RegisterNatives to override the bindings.
-//   In the APK's Java code:
-//       System.loadLibrary("modcore");   // original
-//       System.loadLibrary("patch");     // ours — overrides after
-//
-// If load order cannot be controlled (e.g. it's loaded by the dex inside
-// modcore), use the pthread_create hook path below (HOOK_MODE=1) which
-// delays our RegisterNatives until after the original JNI_OnLoad returns.
+// Load order: System.loadLibrary("modcore") first, then loadLibrary("patch").
+// libmodcore's JNI_OnLoad registers the Native class; we patch it right after.
 // ---------------------------------------------------------------------------
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     JNIEnv* env = nullptr;
@@ -219,97 +185,42 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 
     LOGI("libpatch JNI_OnLoad");
 
-    // 1. Patch the global licensed-flag in libmodcore's .bss
-    uintptr_t base = find_module_base("libmodcore.so");
-    if (base) {
-        LOGI("libmodcore base: %#lx", base);
-        patch_global_state(base);
+    // Step 1 — binary patch (kills integrity check before any Java call fires it)
+    g_modcore_base = find_module_base("libmodcore.so");
+    if (g_modcore_base) {
+        apply_deep_patches(g_modcore_base);
     } else {
-        LOGI("libmodcore not yet mapped — global patch deferred to hook path");
+        LOGE("libmodcore.so not mapped yet — ensure load order: modcore before patch");
     }
 
-    // 2. Override the JNI bindings
-    override_natives(env, "com/manifest/ontop/Native",
-                     kNativeMethods,
-                     (int)(sizeof(kNativeMethods) / sizeof(kNativeMethods[0])));
+    // Step 2 — JNI dispatch override
+    override_natives(env);
 
     return JNI_VERSION_1_6;
 }
 
 // ---------------------------------------------------------------------------
-// PLT/GOT inline hook path (alternative when RegisterNatives isn't enough)
-//
-// If the license check is called from within native code (not via JNI
-// dispatch), we also need to hook the internal function pointers.  This
-// encodes a BR x17 trampoline for aarch64:
-//
-//   ldr  x17, #8        ; 0x58000051
-//   br   x17            ; 0xd61f0220
-//   <8-byte absolute target>
-//
-// Use patch_bytes() to write this 16-byte sequence over the function prologue.
+// Java-callable re-apply — use if libmodcore re-inits its global state at runtime
 // ---------------------------------------------------------------------------
-static void inline_hook(uintptr_t target, uintptr_t replacement) {
-    uint8_t tramp[16];
-    uint32_t ldr_x17_8 = 0x58000051u; // ldr x17, pc+8
-    uint32_t br_x17    = 0xd61f0220u; // br  x17
-    memcpy(tramp + 0, &ldr_x17_8,   4);
-    memcpy(tramp + 4, &br_x17,      4);
-    memcpy(tramp + 8, &replacement, 8);
-    patch_bytes(target, tramp, 16);
-    LOGI("inline hook: %#lx -> %#lx", target, replacement);
-}
-
-// Replacement for the internal requireLicense body (called from native C++ too)
-// Offset in libmodcore: 0x23c64
-static uintptr_t g_modcore_base = 0;
-
-// Called from a secondary hook if the JNI override alone isn't sufficient.
-// Writes a "mov w0, #1; ret" over the function prologue of requireLicense,
-// checkIntegrity, and unlockFeatures so even internal C++ callers get "true".
 extern "C" JNIEXPORT void JNICALL
 Java_com_manifest_ontop_Native_applyDeepPatch(JNIEnv*, jclass) {
-    if (!g_modcore_base) {
+    if (!g_modcore_base)
         g_modcore_base = find_module_base("libmodcore.so");
-    }
-    if (!g_modcore_base) {
-        LOGE("applyDeepPatch: libmodcore not found");
-        return;
-    }
+    if (!g_modcore_base) { LOGE("applyDeepPatch: libmodcore not found"); return; }
+    apply_deep_patches(g_modcore_base);
+}
 
-    // mov w0, #1 ; ret  (4+4 bytes, safe stub for any bool-returning fn)
-    // aarch64: 0x52800020 = mov w0, #1
-    //          0xd65f03c0 = ret
-    const uint8_t ret_true[8] = {
-        0x20, 0x00, 0x80, 0x52,   // mov w0, #1
-        0xc0, 0x03, 0x5f, 0xd6    // ret
-    };
-    // mov w0, #0 ; ret  for verifyResponse (success == 0)
-    const uint8_t ret_zero[8] = {
-        0x00, 0x00, 0x80, 0x52,   // mov w0, #0  (wzr source, but explicit)
-        0xc0, 0x03, 0x5f, 0xd6    // ret
-    };
-    // ret only, no value change — for lockAll()V
-    const uint8_t ret_void[4] = {
-        0xc0, 0x03, 0x5f, 0xd6    // ret
-    };
-
-    struct { uintptr_t off; const uint8_t* stub; size_t len; const char* name; } patches[] = {
-        { 0x23c64, ret_true, 8,  "requireLicense"  },
-        { 0x243a4, ret_true, 8,  "checkIntegrity"  },
-        { 0x23500, ret_true, 8,  "unlockFeatures"  },
-        { 0x216bc, ret_zero, 8,  "verifyResponse"  },
-        { 0x23d2c, ret_void, 4,  "lockAll"         },
-    };
-
-    for (auto& p : patches) {
-        bool ok = patch_bytes(g_modcore_base + p.off, p.stub, p.len);
-        LOGI("deep patch %s @ %#lx: %s",
-             p.name, g_modcore_base + p.off, ok ? "ok" : "FAIL");
-    }
-
-    // Re-apply global state patch after potential re-init
-    patch_global_state(g_modcore_base);
-
-    LOGI("applyDeepPatch complete");
+// ---------------------------------------------------------------------------
+// PLT trampoline helper — available for future use
+// ---------------------------------------------------------------------------
+__attribute__((unused))
+static void inline_hook(uintptr_t target, uintptr_t replacement) {
+    uint8_t t[16];
+    const uint32_t ldr = 0x58000051u;  // ldr x17, pc+8
+    const uint32_t br  = 0xd61f0220u;  // br  x17
+    memcpy(t,    &ldr,         4);
+    memcpy(t+4,  &br,          4);
+    memcpy(t+8,  &replacement, 8);
+    patch_bytes(target, t, 16);
+    LOGI("inline_hook %#lx -> %#lx", target, replacement);
 }
