@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
+#include <initializer_list>
 #include <pthread.h>
 #include <time.h>
 
@@ -239,7 +240,7 @@ static void apply_all(uintptr_t base) {
         const Gate& g = GATES[i];
         uintptr_t a   = base + g.offset;
         bool good = patch_word(a,     g.patch[0])
-                  & patch_word(a + 4, g.patch[1]);
+                  && patch_word(a + 4, g.patch[1]);
         LOGI("[%s] %-32s +0x%05lx",
              good ? "OK  " : "FAIL", g.name, (unsigned long)g.offset);
         if (good) ++ok;
