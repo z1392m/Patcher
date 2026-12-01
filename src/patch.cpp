@@ -289,10 +289,13 @@ static bool get_lib64_dir(char* out, size_t out_sz) {
     return found;
 }
 
+// src/patch.cpp  line 292–298  — replace find_base()
+
 static uintptr_t find_base(void) {
-    for (const char* n : { "libmodcore.so", "libmodcore" }) {
-        uintptr_t b = scan_maps_for(n);
-        if (b) { LOGI("base 0x%lx via '%s'", (unsigned long)b, n); return b; }
+    const char* names[] = { "libmodcore.so", "libmodcore" };
+    for (size_t i = 0; i < 2; ++i) {
+        uintptr_t b = scan_maps_for(names[i]);
+        if (b) { LOGI("base 0x%lx via '%s'", (unsigned long)b, names[i]); return b; }
     }
     return 0;
 }
