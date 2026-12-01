@@ -259,8 +259,6 @@ static void* wait_and_patch(void*) {
     if (!base) { LOGE("timed out"); return nullptr; }
     usleep(50000);
     apply_all(base);
-    usleep(500000);
-    apply_all(base);
     return nullptr;
 }
 
@@ -271,8 +269,6 @@ JNI_OnLoad(JavaVM* /*vm*/, void* /*reserved*/) {
     build_fake_response(); // pre-build so it's ready if any path reads it
     uintptr_t base = find_base();
     if (base) {
-        apply_all(base);
-        usleep(500000);
         apply_all(base);
     } else {
         pthread_t t;
