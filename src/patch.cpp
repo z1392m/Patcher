@@ -54,6 +54,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
+#include <initializer_list>
 #include <pthread.h>
 #include <time.h>
 
