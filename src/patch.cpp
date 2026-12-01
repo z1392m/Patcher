@@ -1,4 +1,4 @@
-// language: C++17, file: patch.cpp, target: Android aarch64, NDK r25+
+// language: C++17, file: patch.cpp, target: Android aarch64, NDK r25+/r26+
 // libpatch.so — companion loader for libmodcore.so (roslegacyscript mod menu)
 //
 // Reverse-engineered surface:
@@ -29,6 +29,7 @@
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>   // strtoull — required explicitly under NDK r26 bionic / -std=c++17
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
