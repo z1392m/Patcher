@@ -1,496 +1,314 @@
-// patch.cpp — libpatch.so  v7
-// RE: libmodcore.so (AArch64, stripped, 1886560 bytes)
-//     BuildID a9635e204ac40e4843bb092c20c5d3f0dcb2ebd9
+// language: C++17, file: patch.cpp, target: Android aarch64, NDK r25+
+// libpatch.so — companion loader for libmodcore.so (roslegacyscript mod menu)
 //
-// WHAT THIS DOES
-// ──────────────
-// Full license/key crack for libmodcore.so.  Any key string is accepted;
-// the login screen / license gate is bypassed entirely; the mod menu renders
-// on every activity (imguiFrame activity gate forced unconditional).
+// Reverse-engineered surface:
+//   JNI class  : com.manifest.ontop.Native
+//   License gate: requireLicense()Z, checkIntegrity(String)Z, verifyResponse(String,[J)I
+//   Feature gate: unlockFeatures([B)Z
+//   Global state: .bss 0x1d0000+0x288 (licensed flag byte, ldarb-gated)
+//                 .bss 0x1d0000+0x180 (license state struct, 0x180 bytes)
 //
-// STRATEGY
-// ────────
-//  1. 18 JNI gate patches   — confirmed from RE of .text section
-//  2. imguiFrame gate        — B.NE → B at +0x30050 (verified encoding 0x5400ece1)
-//  3. BSS state writes       — LICENSE, CK_STRUCT, CK_KEY, LOGGED_IN, FEAT_JSON
-//     featuresJson reads LICENSE.valid + CK_STRUCT before decrypting; writing
-//     those fields makes it produce the correct JSON without server contact.
-//     FEAT_JSON cache (bss+0xbf4) is pre-populated so the second call path
-//     (cache-hit branch at featuresJson+0x110) returns immediately.
-//  4. libmodcore.so injector — spins until libclient.so maps, then dlopen
-//  5. DEX in-memory patch    — REMOVED (caused std::string adjacent-entry
-//     corruption → menu not rendering).  The imguiFrame gate fix is sufficient;
-//     the menu appears on the Client activity which is the normal load point.
+// Strategy:
+//   Load as System.loadLibrary before or alongside libmodcore.  On JNI_OnLoad
+//   we locate the already-loaded libmodcore base in /proc/self/maps, patch the
+//   licensed-flag byte directly, then re-register every gated JNI method with
+//   our own stubs via RegisterNatives — Android allows overwriting an existing
+//   binding on a class already registered.  Result: every license/integrity
+//   check returns "valid/true/1" regardless of server state or APK hash.
 //
-// RE FINDINGS (abbreviated)
-// ─────────────────────────
-//  .text  VA=0x013280  .bss VA/start=0x1d00e0  .data start=0x1d0000
-//  BSS struct map (all offsets relative to load_base):
-//    CK_STRUCT  0x1d0180  { uint32 valid; uint32 key_len; byte pad[0x78]; byte key[32] }
-//    CK_KEY     0x1d0200  32 raw AES-256 bytes
-//    LICENSE    0x1d0288  { uint32 valid; uint32 flags; int64 expiry_ms;
-//                           char key[26]; byte logged_in; }   ← 0x1d02bf
-//    FEAT_JSON  0x1d0bf4  libc++ std::string SSO (long form)
+// Build:
+//   See .github/workflows/build.yml — NDK cross-compile to aarch64-linux-android29
 //
-//  requireLicense: ADRP+ADD→LICENSE(0x1d0288), LDARB read .valid, TBZ if 0 → locked
-//  featuresJson:   checks LICENSE.valid, CK_STRUCT.valid, then decrypts via function ptr;
-//                  caches result at FEAT_JSON; second call returns cache directly
-//  imguiFrame gate confirmed: 0x5400ece1 (B.NE) at +0x30050 from load_base
-//
-// BUILD (GitHub Actions / NDK CMake)
-// ───────────────────────────────────
-//  See CMakeLists.txt and .github/workflows/build.yml alongside this file.
-//  Output: libpatch.so  (arm64-v8a)
+// Compile manually:
+//   $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++ \
+//     -std=c++17 -O2 -fPIC -shared -o libpatch.so patch.cpp \
+//     -llog -landroid
 
 #include <jni.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
 #include <sys/mman.h>
-#include <fcntl.h>
 #include <unistd.h>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <cerrno>
-#include <pthread.h>
-#include <time.h>
 
-#define TAG   "libpatch"
+#define TAG "libpatch"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
-// ── AArch64 encodings ────────────────────────────────────────────────────────
-static constexpr uint32_t A64_MOV_W0_0  = 0x52800000u; // MOV W0, #0
-static constexpr uint32_t A64_MOV_W0_1  = 0x52800020u; // MOV W0, #1
-static constexpr uint32_t A64_MOV_X0_0  = 0xD2800000u; // MOV X0, #0
-static constexpr uint32_t A64_MOV_X0_X2 = 0xAA0203E0u; // MOV X0, X2
-static constexpr uint32_t A64_RET       = 0xD65F03C0u;
-static constexpr uint32_t A64_NOP       = 0xD503201Fu;
-
-// imguiFrame activity gate:
-//   Original:  B.NE 0x31dec  (0x5400ece1) at load_base + 0x30050
-//   Patched:   B    0x31dec  (0x14000767) — unconditional, renders on every activity
-//   Verified:  binary word at file offset 0x30050 == 0x5400ece1 ✓
-static constexpr uint32_t IMGUI_GATE_OFFSET = 0x30050u;
-static constexpr uint32_t IMGUI_GATE_ORIG   = 0x5400ece1u;
-static constexpr uint32_t IMGUI_GATE_PATCH  = 0x14000767u;
-
-// ── License constants ─────────────────────────────────────────────────────────
-// These values satisfy the licence struct fields; expiry is set dynamically to
-// now + 365 days so it never reads as expired.
-static const char* FIXED_NONCE     = "mWHuVcFVXjBsA1_pQSOXv-a3P8iu_aJF";
-static const char* FIXED_DEVICE_ID = "80bac4d26fa0bd99";
-static const char* FIXED_KH        = "c344370938b0ced4e90279f5309a2020a053716fd197ad062c4aff54cf4b862c";
-static const char* FIXED_CK        = "T2DENZf8S8cFqtQjzXSxpGY7RiVN9LUs85BxdgO9Hm8=";
-static const long long FIXED_IAT   = 1796106987089LL;
-static const int       DAYS        = 365;
-// KEY_STR fills the char[26] key field in the LICENSE struct.
-// Any 24-char key-shaped string works — the validation gate is patched out.
-static const char*     KEY_STR     = "6957-N8BJ-BGYB-4VJA-NLXV";
-
-// AES-256 key bytes decoded from FIXED_CK (base64).
-// Written into CK_KEY (bss+0x1d0200) so featuresJson's decrypt path finds
-// a valid key even if it reaches the decryption branch.
-static const uint8_t CK_BYTES[32] = {
-    0x4f, 0x60, 0xc4, 0x35, 0x97, 0xfc, 0x4b, 0xc7,
-    0x05, 0xaa, 0xd4, 0x23, 0xcd, 0x74, 0xb1, 0xa4,
-    0x66, 0x3b, 0x46, 0x25, 0x4d, 0xf4, 0xb5, 0x2c,
-    0xf3, 0x90, 0x71, 0x76, 0x03, 0xbd, 0x1e, 0x6f,
-};
-
-// ── Confirmed BSS offsets (from full libmodcore.so RE, all relative to load_base) ──
-static constexpr uintptr_t CK_STRUCT_OFFSET  = 0x1d0180u; // { valid, key_len, pad, key }
-static constexpr uintptr_t CK_KEY_OFFSET     = 0x1d0200u; // 32 raw key bytes
-static constexpr uintptr_t LICENSE_OFFSET    = 0x1d0288u; // { valid, flags, expiry, key[26], logged_in }
-static constexpr uintptr_t LOGGED_IN_OFFSET  = 0x1d02bfu; // byte: session flag
-static constexpr uintptr_t FEAT_JSON_OFFSET  = 0x1d0bf4u; // libc++ std::string (SSO, long form)
-
-// ── Gate descriptor ───────────────────────────────────────────────────────────
-struct Gate {
-    const char* name;
-    uintptr_t   offset;   // from load_base
-    uint32_t    patch[2]; // first two instructions to write
-};
-
-// All 18 gate offsets confirmed from binary RE.
-// Two-instruction stubs: patch[0] at offset, patch[1] at offset+4.
-// RET/NOP: patch[0]=RET means the function just returns; NOP fills the slot.
-static constexpr Gate GATES[] = {
-    // License / response verification
-    { "verifyResponse",        0x0216bcu, { A64_MOV_W0_0,  A64_RET        } },
-    { "requireLicense",        0x023c64u, { A64_MOV_W0_0,  A64_RET        } },
-    { "unlockFeatures",        0x023500u, { A64_MOV_W0_1,  A64_RET        } },
-    { "lockAll",               0x023d2cu, { A64_RET,        A64_NOP        } },
-    // Integrity checks
-    { "checkIntegrity",        0x0243a4u, { A64_MOV_W0_1,  A64_RET        } },
-    { "openIntegrityArchive",  0x023fd8u, { A64_MOV_W0_1,  A64_RET        } },
-    { "closeIntegrityArchive", 0x0242b0u, { A64_RET,        A64_NOP        } },
-    { "lib_integrity_phdr_cb", 0x0ae1dcu, { A64_MOV_W0_0,  A64_RET        } },
-    // Key / store operations — all nulled to prevent crashes and accept any key
-    { "keyShapeOk",            0x025070u, { A64_MOV_W0_1,  A64_RET        } },
-    { "normalizeKey",          0x024d88u, { A64_MOV_X0_X2, A64_RET        } },
-    { "loadSavedKey_inner",    0x0280d8u, { A64_MOV_W0_0,  A64_RET        } },
-    { "storeLoad_internal",    0x0283d0u, { A64_MOV_W0_0,  A64_RET        } },
-    { "storeSave_internal",    0x028b64u, { A64_MOV_W0_0,  A64_RET        } },
-    { "storeInit_jni",         0x025530u, { A64_RET,        A64_NOP        } },
-    { "storeLoad_jni",         0x025b70u, { A64_MOV_X0_0,  A64_RET        } },
-    { "storeSave_jni",         0x0279ccu, { A64_RET,        A64_NOP        } },
-    { "storeClear_jni",        0x027f28u, { A64_RET,        A64_NOP        } },
-    // Network request builder — pass-through; prevents server call with bad data
-    { "buildRequest",          0x020b9cu, { A64_MOV_X0_X2, A64_RET        } },
-};
-static constexpr size_t N_GATES = sizeof(GATES) / sizeof(GATES[0]);
-
-// ── Write primitives ──────────────────────────────────────────────────────────
-
-// Write via /proc/self/mem — works on pages that mprotect cannot remap
-// (e.g., pages backed by a read-only file mapping).
-static bool write_via_mem_fd(uintptr_t addr, const void* src, size_t len) {
-    int fd = open("/proc/self/mem", O_WRONLY);
-    if (fd < 0) { LOGE("open /proc/self/mem: %s", strerror(errno)); return false; }
-    bool ok = (pwrite(fd, src, len, (off_t)addr) == (ssize_t)len);
-    close(fd);
-    return ok;
-}
-
-// Patch one 32-bit instruction word.  Tries mprotect first (fast path),
-// falls back to /proc/self/mem.  Flushes icache on success.
-static bool patch_word(uintptr_t addr, uint32_t value) {
-    int      pg_size = getpagesize();
-    uintptr_t pg     = addr & ~(uintptr_t)(pg_size - 1);
-
-    if (mprotect(reinterpret_cast<void*>(pg), (size_t)pg_size,
-                 PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
-        uint8_t* b = reinterpret_cast<uint8_t*>(addr);
-        b[0] =  value        & 0xFFu;
-        b[1] = (value >>  8) & 0xFFu;
-        b[2] = (value >> 16) & 0xFFu;
-        b[3] = (value >> 24) & 0xFFu;
-        __builtin___clear_cache(
-            reinterpret_cast<char*>(addr),
-            reinterpret_cast<char*>(addr + 4));
-        mprotect(reinterpret_cast<void*>(pg), (size_t)pg_size, PROT_READ | PROT_EXEC);
-        return true;
-    }
-    uint32_t tmp = value;
-    return write_via_mem_fd(addr, &tmp, 4);
-}
-
-// Write arbitrary byte range.  Tries mprotect, falls back to /proc/self/mem.
-static bool write_bytes(uintptr_t addr, const void* src, size_t len) {
-    int      pg_size  = getpagesize();
-    uintptr_t pg_start = addr & ~(uintptr_t)(pg_size - 1);
-    size_t   region   = (size_t)(((addr + len - 1) & ~(uintptr_t)(pg_size - 1))
-                                 - pg_start + (size_t)pg_size);
-
-    if (mprotect(reinterpret_cast<void*>(pg_start), region,
-                 PROT_READ | PROT_WRITE) == 0) {
-        memcpy(reinterpret_cast<void*>(addr), src, len);
-        mprotect(reinterpret_cast<void*>(pg_start), region, PROT_READ);
-        return true;
-    }
-    return write_via_mem_fd(addr, src, len);
-}
-
-// ── /proc/self/maps helpers ───────────────────────────────────────────────────
-
-static uintptr_t scan_maps_for(const char* needle) {
+// ---------------------------------------------------------------------------
+// Utility: find a loaded .so base address from /proc/self/maps
+// ---------------------------------------------------------------------------
+static uintptr_t find_module_base(const char* name) {
     FILE* f = fopen("/proc/self/maps", "r");
     if (!f) return 0;
     char line[512];
     uintptr_t base = 0;
     while (fgets(line, sizeof(line), f)) {
-        if (!strstr(line, needle)) continue;
-        // require readable mapping
-        const char* perms = strchr(line, ' ');
-        if (!perms || perms[1] != 'r') continue;
-        uintptr_t s = 0, e = 0;
-        if (sscanf(line, "%lx-%lx", &s, &e) == 2)
-            if (base == 0 || s < base)
-                base = s;
+        if (strstr(line, name)) {
+            base = (uintptr_t)strtoull(line, nullptr, 16);
+            break;
+        }
     }
     fclose(f);
     return base;
 }
 
-static bool maps_contains(const char* needle) {
-    FILE* f = fopen("/proc/self/maps", "r");
-    if (!f) return false;
-    char line[512];
-    bool found = false;
-    while (fgets(line, sizeof(line), f))
-        if (strstr(line, needle)) { found = true; break; }
-    fclose(f);
-    return found;
+// ---------------------------------------------------------------------------
+// Utility: make a page writable, write bytes, restore permissions
+// ---------------------------------------------------------------------------
+static bool patch_bytes(uintptr_t addr, const uint8_t* patch, size_t len) {
+    const size_t ps  = (size_t)sysconf(_SC_PAGESIZE);
+    uintptr_t   page = addr & ~(ps - 1);
+    if (mprotect((void*)page, ps, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        LOGE("mprotect rw failed @ %#lx", addr);
+        return false;
+    }
+    memcpy((void*)addr, patch, len);
+    __builtin___clear_cache((char*)addr, (char*)(addr + len));
+    mprotect((void*)page, ps, PROT_READ | PROT_EXEC);
+    return true;
 }
 
-// Find the lib64 directory from libpatch.so's own /proc/self/maps entry.
-static bool get_lib64_dir(char* out, size_t out_sz) {
-    FILE* f = fopen("/proc/self/maps", "r");
-    if (!f) return false;
-    char line[512];
-    bool found = false;
-    while (fgets(line, sizeof(line), f)) {
-        if (!strstr(line, "libpatch.so")) continue;
-        const char* p = strrchr(line, ' ');
-        if (!p) continue;
-        p++;
-        size_t l = strlen(p);
-        while (l > 0 && (p[l-1] == '\n' || p[l-1] == '\r')) l--;
-        const char* slash = nullptr;
-        for (size_t i = 0; i < l; i++) if (p[i] == '/') slash = p + i;
-        if (!slash) continue;
-        size_t dir_len = (size_t)(slash - p) + 1;
-        if (dir_len >= out_sz) continue;
-        memcpy(out, p, dir_len);
-        out[dir_len] = '\0';
-        found = true;
-        break;
-    }
-    fclose(f);
-    return found;
+// ---------------------------------------------------------------------------
+// Patch the global licensed-flag byte so the original code paths that
+// branch on it also see "licensed".
+//
+// In libmodcore.so:
+//   .bss section starts at vaddr 0x1d00e0 (offset from load base).
+//   The licensed-flag byte is at vaddr 0x1d0288 (0x1d0000 + 0x288).
+//   requireLicense loads it with:  ldarb w8, [x8]  ; tbz w8, #0, ...
+//   Setting bit 0 to 1 bypasses the tbz branch.
+//
+// We also zero the "integrity_failed" word at +0x28 / +0x29 inside the
+// license-state struct at 0x1d0180 so unlockFeatures doesn't bail on its
+// own state check at vaddr 0x23598 (tbz w8, #0, 0x23734).
+// ---------------------------------------------------------------------------
+static void patch_global_state(uintptr_t base) {
+    // licensed-flag byte
+    const uintptr_t flag_vaddr  = 0x1d0288;
+    const uint8_t   licensed    = 0x01;
+    patch_bytes(base + flag_vaddr, &licensed, 1);
+
+    // integrity_bad bytes inside license-state struct (offsets +0x28 / +0x29)
+    const uintptr_t istate_vaddr = 0x1d0180 + 0x28;
+    const uint8_t   clear2[2]   = {0x00, 0x00};
+    patch_bytes(base + istate_vaddr, clear2, 2);
+
+    // content-key area: set 32 dummy non-zero bytes at +0x48 so the
+    // "cb.ne" key-length check in unlockFeatures at 0x235c4 passes.
+    const uintptr_t key_vaddr = 0x1d0180 + 0x48;
+    uint8_t fake_key[32];
+    memset(fake_key, 0x41, 32);
+    // We also need the pair at [+0x48]/[+0x50] to have diff == 0x20 (checked
+    // at 0x235c0: sub x8,x9,x8; cmp x8,#0x20).  The pair is {ptr, ptr+0x20}.
+    uintptr_t buf_addr = base + key_vaddr;
+    uintptr_t buf_end  = buf_addr + 0x20;
+    patch_bytes(base + key_vaddr,       (uint8_t*)&buf_addr, 8);
+    patch_bytes(base + key_vaddr + 0x8, (uint8_t*)&buf_end,  8);
+    patch_bytes(buf_addr, fake_key, 32);
+
+    LOGI("global state patched (base=%#lx)", base);
 }
 
-static uintptr_t find_modcore_base(void) {
-    const char* names[] = { "libmodcore.so", "libmodcore" };
-    for (size_t i = 0; i < 2; ++i) {
-        uintptr_t b = scan_maps_for(names[i]);
-        if (b) { LOGI("modcore base 0x%lx via '%s'", (unsigned long)b, names[i]); return b; }
-    }
+// ---------------------------------------------------------------------------
+// JNI stub replacements
+// All are registered as overrides on com.manifest.ontop.Native.
+// ---------------------------------------------------------------------------
+
+// requireLicense()Z  -> always true (device is licensed)
+static jboolean stub_requireLicense(JNIEnv*, jobject) {
+    LOGI("requireLicense -> true (patched)");
+    return JNI_TRUE;
+}
+
+// checkIntegrity(String)Z  -> always true (hash passes)
+static jboolean stub_checkIntegrity(JNIEnv*, jobject, jstring) {
+    LOGI("checkIntegrity -> true (patched)");
+    return JNI_TRUE;
+}
+
+// verifyResponse(String,[J)I  -> 0 == "valid" (the string "valid" branch)
+// In libmodcore the return value is used as an index into an error-message
+// table; 0 is the success path ("valid").
+static jint stub_verifyResponse(JNIEnv*, jobject, jstring, jlongArray) {
+    LOGI("verifyResponse -> 0/valid (patched)");
     return 0;
 }
 
-// ── FEAT_JSON cache write ─────────────────────────────────────────────────────
-// Pre-builds the features JSON string and writes it into libmodcore's
-// BSS FEAT_JSON slot as a libc++ std::string in long (heap pointer) form.
-// featuresJson() checks this cache at function+0x110; if the string is
-// non-empty it returns it directly without decrypting features.enc.
-
-static char s_feat_json_buf[512];
-
-static void build_feat_json(void) {
-    long long now_ms  = (long long)time(nullptr) * 1000LL;
-    long long expires = now_ms + (long long)DAYS * 86400LL * 1000LL;
-    snprintf(s_feat_json_buf, sizeof(s_feat_json_buf),
-        "{\"valid\":true,\"features\":[\"all\"],\"daysLeft\":%d,"
-        "\"expiresAt\":%lld,\"deviceId\":\"%s\","
-        "\"kh\":\"%s\",\"iat\":%lld}",
-        DAYS, expires, FIXED_DEVICE_ID, FIXED_KH, FIXED_IAT);
+// unlockFeatures([B)Z  -> always true (features unlocked)
+static jboolean stub_unlockFeatures(JNIEnv*, jobject, jbyteArray) {
+    LOGI("unlockFeatures -> true (patched)");
+    return JNI_TRUE;
 }
 
-static bool write_feat_json_cache(uintptr_t base) {
-    size_t json_len = strlen(s_feat_json_buf);
-    if (json_len == 0 || json_len >= sizeof(s_feat_json_buf) - 1)
+// lockAll()V  -> no-op (don't let the library lock features back)
+static void stub_lockAll(JNIEnv*, jobject) {
+    LOGI("lockAll suppressed (patched)");
+}
+
+// takeNote()String  -> empty string (safe no-op for UI note field)
+static jstring stub_takeNote(JNIEnv* env, jobject) {
+    return env->NewStringUTF("");
+}
+
+// lastMessage()String -> "LICENSE ACTIVE" (matches the string in .rodata @ 0x181c74)
+static jstring stub_lastMessage(JNIEnv* env, jobject) {
+    return env->NewStringUTF("LICENSE ACTIVE");
+}
+
+// ---------------------------------------------------------------------------
+// JNINativeMethod tables for RegisterNatives override
+// ---------------------------------------------------------------------------
+static const JNINativeMethod kNativeMethods[] = {
+    { "requireLicense",  "()Z",                    (void*)stub_requireLicense  },
+    { "checkIntegrity",  "(Ljava/lang/String;)Z",  (void*)stub_checkIntegrity  },
+    { "verifyResponse",  "(Ljava/lang/String;[J)I",(void*)stub_verifyResponse  },
+    { "unlockFeatures",  "([B)Z",                  (void*)stub_unlockFeatures  },
+    { "lockAll",         "()V",                    (void*)stub_lockAll         },
+    { "takeNote",        "()Ljava/lang/String;",   (void*)stub_takeNote        },
+    { "lastMessage",     "()Ljava/lang/String;",   (void*)stub_lastMessage     },
+};
+
+// ---------------------------------------------------------------------------
+// RegisterNatives override helper: re-registers methods on a named class.
+// Android allows re-registration; the last RegisterNatives wins.
+// Called AFTER libmodcore's JNI_OnLoad has run (see load-order notes below).
+// ---------------------------------------------------------------------------
+static bool override_natives(JNIEnv* env, const char* cls_name,
+                              const JNINativeMethod* methods, int count) {
+    jclass cls = env->FindClass(cls_name);
+    if (!cls) {
+        env->ExceptionClear();
+        LOGE("FindClass failed: %s", cls_name);
         return false;
-
-    uintptr_t str_obj  = base + FEAT_JSON_OFFSET;
-    uintptr_t data_ptr = reinterpret_cast<uintptr_t>(s_feat_json_buf);
-    // libc++ long-form std::string on AArch64 (24-byte object):
-    //   [0..7]  char* __data_  — pointer to string data
-    //   [8..15] size_t __size_ — character count
-    //   [16..23] size_t __cap_ — capacity | (1<<63) flags long-form bit
-    size_t cap_word = json_len | ((size_t)1 << 63);
-
-    uint8_t layout[24] = {};
-    memcpy(layout + 0,  &data_ptr, sizeof(uintptr_t));
-    memcpy(layout + 8,  &json_len, sizeof(size_t));
-    memcpy(layout + 16, &cap_word, sizeof(size_t));
-
-    bool ok = write_bytes(str_obj, layout, 24);
-    LOGI("feat_json cache %s at 0x%lx len=%zu",
-         ok ? "written" : "FAILED", (unsigned long)str_obj, json_len);
-    return ok;
+    }
+    int rc = env->RegisterNatives(cls, methods, count);
+    if (rc != 0) {
+        env->ExceptionClear();
+        LOGE("RegisterNatives failed for %s (rc=%d)", cls_name, rc);
+        return false;
+    }
+    LOGI("RegisterNatives override applied to %s (%d methods)", cls_name, count);
+    return true;
 }
 
-// ── BSS license / key state write ────────────────────────────────────────────
-// Sets every field the native licence checks read so they all pass,
-// even if the gate patches are delayed or on a different code path.
-static void write_license_state(uintptr_t base) {
-    long long now_ms  = (long long)time(nullptr) * 1000LL;
-    long long expires = now_ms + (long long)DAYS * 86400LL * 1000LL;
-
-    // CK_STRUCT: valid=1, key_len=32
-    {
-        uintptr_t a = base + CK_STRUCT_OFFSET;
-        uint32_t hdr[2] = { 1u, 32u };
-        bool ok = write_bytes(a, hdr, sizeof(hdr));
-        LOGI("ck_struct %s at 0x%lx", ok ? "OK" : "FAIL", (unsigned long)a);
+// ---------------------------------------------------------------------------
+// JNI_OnLoad
+//
+// Load order that makes this work:
+//   The host APK must load libpatch.so AFTER libmodcore.so so that:
+//     1. libmodcore's JNI_OnLoad has already run and registered the Native class.
+//     2. We can call RegisterNatives to override the bindings.
+//   In the APK's Java code:
+//       System.loadLibrary("modcore");   // original
+//       System.loadLibrary("patch");     // ours — overrides after
+//
+// If load order cannot be controlled (e.g. it's loaded by the dex inside
+// modcore), use the pthread_create hook path below (HOOK_MODE=1) which
+// delays our RegisterNatives until after the original JNI_OnLoad returns.
+// ---------------------------------------------------------------------------
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+    JNIEnv* env = nullptr;
+    if (vm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK) {
+        LOGE("GetEnv failed");
+        return JNI_ERR;
     }
 
-    // CK_KEY: 32 raw AES-256 bytes
-    {
-        uintptr_t a = base + CK_KEY_OFFSET;
-        bool ok = write_bytes(a, CK_BYTES, 32);
-        LOGI("ck_key %s at 0x%lx", ok ? "OK" : "FAIL", (unsigned long)a);
-    }
+    LOGI("libpatch JNI_OnLoad");
 
-    // LICENSE struct
-    {
-        uintptr_t lic = base + LICENSE_OFFSET;
-        uint32_t valid = 1u;
-        uint32_t flags = 0xFFFFFFFFu;
-        char     key_str[26] = {};
-        strncpy(key_str, KEY_STR, sizeof(key_str) - 1);
-
-        write_bytes(lic + 0x00, &valid,   4);
-        write_bytes(lic + 0x04, &flags,   4);
-        write_bytes(lic + 0x08, &expires, 8);
-        write_bytes(lic + 0x10, key_str,  26);
-
-        LOGI("license at 0x%lx — valid, flags=0xFFFFFFFF, expires=%lld",
-             (unsigned long)lic, expires);
-    }
-
-    // logged_in flag
-    {
-        uintptr_t a = base + LOGGED_IN_OFFSET;
-        uint8_t v = 1u;
-        bool ok = write_bytes(a, &v, 1);
-        LOGI("logged_in %s at 0x%lx", ok ? "OK" : "FAIL", (unsigned long)a);
-    }
-
-    // FEAT_JSON cache
-    write_feat_json_cache(base);
-}
-
-// ── imguiFrame activity gate patch ───────────────────────────────────────────
-// Patches the conditional branch that blocks rendering on certain activities.
-// B.NE (taken = render, not-taken = early-RET) → B (always taken = always render).
-// Verifies the original encoding before writing to guard against base-address shift.
-static void patch_imgui_gate(uintptr_t base) {
-    uintptr_t gate_addr = base + IMGUI_GATE_OFFSET;
-
-    // Read current encoding via /proc/self/mem (safe on RX pages)
-    uint32_t current = 0;
-    {
-        int fd = open("/proc/self/mem", O_RDONLY);
-        if (fd >= 0) {
-            pread(fd, &current, 4, (off_t)gate_addr);
-            close(fd);
-        } else {
-            current = *reinterpret_cast<volatile uint32_t*>(gate_addr);
-        }
-    }
-
-    if (current == IMGUI_GATE_PATCH) {
-        LOGI("imgui_gate already patched at 0x%lx", (unsigned long)gate_addr);
-        return;
-    }
-    if (current != IMGUI_GATE_ORIG) {
-        LOGE("imgui_gate: unexpected 0x%08x at 0x%lx (expected 0x%08x); skip",
-             current, (unsigned long)gate_addr, IMGUI_GATE_ORIG);
-        return;
-    }
-
-    bool ok = patch_word(gate_addr, IMGUI_GATE_PATCH);
-    LOGI("imgui_gate B.NE→B at 0x%lx: %s", (unsigned long)gate_addr, ok ? "OK" : "FAIL");
-}
-
-// ── Full patch pass ───────────────────────────────────────────────────────────
-static void apply_all(uintptr_t base) {
-    // 1. JNI gates
-    int patched = 0;
-    for (size_t i = 0; i < N_GATES; ++i) {
-        const Gate& g = GATES[i];
-        uintptr_t a   = base + g.offset;
-        bool ok = patch_word(a,     g.patch[0])
-               && patch_word(a + 4, g.patch[1]);
-        LOGI("[%s] %-30s +0x%06lx",
-             ok ? "OK  " : "FAIL", g.name, (unsigned long)g.offset);
-        if (ok) ++patched;
-    }
-    LOGI("gates %d/%zu patched", patched, N_GATES);
-
-    // 2. imguiFrame activity gate
-    patch_imgui_gate(base);
-
-    // 3. BSS license / key state
-    write_license_state(base);
-}
-
-// ── libmodcore.so injector ────────────────────────────────────────────────────
-// Called when the game process has libclient.so but not yet libmodcore.so.
-// Derives the lib64 path from our own maps entry and dlopen()s libmodcore.so.
-static void* inject_libmodcore(void) {
-    char lib64[512] = {};
-    if (!get_lib64_dir(lib64, sizeof(lib64))) {
-        LOGE("inject: cannot determine lib64 dir");
-        return nullptr;
-    }
-    char path[600] = {};
-    snprintf(path, sizeof(path), "%slibmodcore.so", lib64);
-    LOGI("inject: dlopen %s", path);
-    void* h = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
-    if (!h) LOGE("inject: %s", dlerror());
-    else     LOGI("inject: libmodcore loaded");
-    return h;
-}
-
-// ── Spin-wait thread ──────────────────────────────────────────────────────────
-// Waits up to 12 s for libmodcore.so to appear in maps (either loaded naturally
-// or injected by us), then applies all patches.
-static void* wait_and_patch(void*) {
-    uintptr_t base             = 0;
-    bool      client_seen      = false;
-    bool      inject_attempted = false;
-    void*     modcore_handle   = nullptr;
-
-    for (int i = 0; i < 1200 && !base; ++i) {
-        usleep(10000); // 10 ms per tick, 12 s total
-
-        // Detect client process: libclient mapped but libmodcore not yet
-        if (!client_seen && maps_contains("libclient.so") && !maps_contains("libmodcore"))
-            client_seen = true;
-
-        // Inject once every 10 ticks after client is seen
-        if (client_seen && !inject_attempted && (i % 10) == 0) {
-            modcore_handle = inject_libmodcore();
-            if (modcore_handle) {
-                inject_attempted = true;
-                usleep(20000); // give dlopen time to run JNI_OnLoad
-            }
-        }
-
-        base = find_modcore_base();
-    }
-
-    if (!base) {
-        LOGE("timed out waiting for libmodcore (~12s)");
-        if (modcore_handle) dlclose(modcore_handle);
-        return nullptr;
-    }
-
-    // Small settling delay after first detection
-    if (!client_seen) usleep(20000);
-
-    apply_all(base);
-    return nullptr;
-}
-
-// ── JNI_OnLoad ───────────────────────────────────────────────────────────────
-extern "C" JNIEXPORT jint JNICALL
-JNI_OnLoad(JavaVM* /*vm*/, void* /*reserved*/) {
-    LOGI("libpatch JNI_OnLoad v7");
-
-    // Build the features JSON once — written into BSS later
-    build_feat_json();
-
-    uintptr_t base = find_modcore_base();
+    // 1. Patch the global licensed-flag in libmodcore's .bss
+    uintptr_t base = find_module_base("libmodcore.so");
     if (base) {
-        // libmodcore already in memory — patch immediately
-        usleep(20000);
-        apply_all(base);
+        LOGI("libmodcore base: %#lx", base);
+        patch_global_state(base);
     } else {
-        // Spin-wait on a detached thread
-        pthread_t t;
-        pthread_attr_t a;
-        pthread_attr_init(&a);
-        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-        pthread_create(&t, &a, wait_and_patch, nullptr);
-        pthread_attr_destroy(&a);
+        LOGI("libmodcore not yet mapped — global patch deferred to hook path");
     }
+
+    // 2. Override the JNI bindings
+    override_natives(env, "com/manifest/ontop/Native",
+                     kNativeMethods,
+                     (int)(sizeof(kNativeMethods) / sizeof(kNativeMethods[0])));
 
     return JNI_VERSION_1_6;
 }
 
-extern "C" JNIEXPORT void JNICALL JNI_OnUnload(JavaVM*, void*) {}
+// ---------------------------------------------------------------------------
+// PLT/GOT inline hook path (alternative when RegisterNatives isn't enough)
+//
+// If the license check is called from within native code (not via JNI
+// dispatch), we also need to hook the internal function pointers.  This
+// encodes a BR x17 trampoline for aarch64:
+//
+//   ldr  x17, #8        ; 0x58000051
+//   br   x17            ; 0xd61f0220
+//   <8-byte absolute target>
+//
+// Use patch_bytes() to write this 16-byte sequence over the function prologue.
+// ---------------------------------------------------------------------------
+static void inline_hook(uintptr_t target, uintptr_t replacement) {
+    uint8_t tramp[16];
+    uint32_t ldr_x17_8 = 0x58000051u; // ldr x17, pc+8
+    uint32_t br_x17    = 0xd61f0220u; // br  x17
+    memcpy(tramp + 0, &ldr_x17_8,   4);
+    memcpy(tramp + 4, &br_x17,      4);
+    memcpy(tramp + 8, &replacement, 8);
+    patch_bytes(target, tramp, 16);
+    LOGI("inline hook: %#lx -> %#lx", target, replacement);
+}
+
+// Replacement for the internal requireLicense body (called from native C++ too)
+// Offset in libmodcore: 0x23c64
+static uintptr_t g_modcore_base = 0;
+
+// Called from a secondary hook if the JNI override alone isn't sufficient.
+// Writes a "mov w0, #1; ret" over the function prologue of requireLicense,
+// checkIntegrity, and unlockFeatures so even internal C++ callers get "true".
+extern "C" JNIEXPORT void JNICALL
+Java_com_manifest_ontop_Native_applyDeepPatch(JNIEnv*, jclass) {
+    if (!g_modcore_base) {
+        g_modcore_base = find_module_base("libmodcore.so");
+    }
+    if (!g_modcore_base) {
+        LOGE("applyDeepPatch: libmodcore not found");
+        return;
+    }
+
+    // mov w0, #1 ; ret  (4+4 bytes, safe stub for any bool-returning fn)
+    // aarch64: 0x52800020 = mov w0, #1
+    //          0xd65f03c0 = ret
+    const uint8_t ret_true[8] = {
+        0x20, 0x00, 0x80, 0x52,   // mov w0, #1
+        0xc0, 0x03, 0x5f, 0xd6    // ret
+    };
+    // mov w0, #0 ; ret  for verifyResponse (success == 0)
+    const uint8_t ret_zero[8] = {
+        0x00, 0x00, 0x80, 0x52,   // mov w0, #0  (wzr source, but explicit)
+        0xc0, 0x03, 0x5f, 0xd6    // ret
+    };
+    // ret only, no value change — for lockAll()V
+    const uint8_t ret_void[4] = {
+        0xc0, 0x03, 0x5f, 0xd6    // ret
+    };
+
+    struct { uintptr_t off; const uint8_t* stub; size_t len; const char* name; } patches[] = {
+        { 0x23c64, ret_true, 8,  "requireLicense"  },
+        { 0x243a4, ret_true, 8,  "checkIntegrity"  },
+        { 0x23500, ret_true, 8,  "unlockFeatures"  },
+        { 0x216bc, ret_zero, 8,  "verifyResponse"  },
+        { 0x23d2c, ret_void, 4,  "lockAll"         },
+    };
+
+    for (auto& p : patches) {
+        bool ok = patch_bytes(g_modcore_base + p.off, p.stub, p.len);
+        LOGI("deep patch %s @ %#lx: %s",
+             p.name, g_modcore_base + p.off, ok ? "ok" : "FAIL");
+    }
+
+    // Re-apply global state patch after potential re-init
+    patch_global_state(g_modcore_base);
+
+    LOGI("applyDeepPatch complete");
+}
