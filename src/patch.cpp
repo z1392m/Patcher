@@ -1,42 +1,48 @@
-// src/patch.cpp — full replacement
+// src/patch.cpp — full replacement  v3
 // Built by Olivia — https://discord.gg/ojailbreaks
 //
 // Fake response injection + 365-day expiry rewrite + any-key accept
 // + store subsystem fully killed (crash fix)
 // + normalizeKey / buildRequest null-return crash FIX
+// + ck key direct-write FIX  ← NEW — this is what unblocked features.enc
 //
 // ═══════════════════════════════════════════════════════════════════════════
-// CRASH ROOT CAUSE (confirmed via logcat line 10610):
+// ROOT CAUSE ANALYSIS (confirmed by full .so RE — BuildID a9635e20...)
 //
-//   FATAL EXCEPTION: main — net.roslegacy.prod
-//   java.lang.NullPointerException: Attempt to invoke virtual method
-//   'int java.lang.String.length()' on a null object reference
-//       at com.manifest.ontop.U.a(SourceFile:26)
-//       at com.manifest.ontop.G.onClick(SourceFile:443)
+// CRASH 1 (original):
+//   normalizeKey → MOV X0,#0 (null jstring) → onClick calls .length() → NPE
+//   buildRequest → MOV X0,#1 (garbage ptr) → same path
+//   FIX: both echo first jstring arg back (MOV X0,X2 / RET)
 //
-//   The original patch had:
-//     normalizeKey  → MOV X0,#0 / RET   (returns null JNI String)
-//     buildRequest  → MOV X0,#1 / RET   (returns garbage non-null pointer)
+// CRASH 2 / ERROR "features.enc missing or made with another key":
+//   verifyResponse is patched to RET immediately → never runs → ck key
+//   (AES-256 content key, 32 bytes from server "ck" field) is never stored
+//   into the ck buffer at load_base+0x1d0200.
+//   featuresJson reads that buffer to AES-decrypt features.enc → gets zero
+//   key → decrypt fails → returns null → Java throws the UI error.
 //
-//   normalizeKey(String key) is called by the KeyGate onClick handler.
-//   The returned jstring is immediately passed into U.a() which calls
-//   .length() on it. Returning null (X0=0) produces a null JNI local ref,
-//   which the runtime converts to a Java null reference → NPE on .length().
+//   RE PROOF:
+//     featuresJson(+0x0239f8):
+//       ADRP X20, #0x1d0000
+//       ADD  X20, X20, #0x180      ← ck wrapper struct at 0x1d0180
+//       ...
+//       ADD  X0, X20, #0x80        ← ck key bytes at 0x1d0200 (passed to AES)
+//       BL   <AES-256-CBC/GCM decrypt>
 //
-//   FIX: Both functions must return their first String argument unchanged:
-//     normalizeKey(JNIEnv*, jobject, jstring key)   → return key  (X2→X0)
-//     buildRequest(JNIEnv*, jobject, jstring a, ...) → return a   (X2→X0)
+//     verifyResponse(+0x0216bc) writes ck here when it runs for real.
+//     We bypass verifyResponse entirely → must write ck ourselves.
 //
-//   AArch64 JNI calling convention:
-//     X0 = JNIEnv*
-//     X1 = jobject (this)
-//     X2 = first explicit parameter  ← the jstring we want to echo back
-//
-//   Instruction: MOV X0, X2  = 0xAA0203E0
+//   FIX: write_license_state() now writes the real 32-byte ck to
+//        load_base + 0x1d0200, plus sets the ck-valid flag at 0x1d0180.
 //
 // ═══════════════════════════════════════════════════════════════════════════
-// All other offsets verified against libmodcore.so
-// BuildID sha1=a9635e204ac40e4843bb092c20c5d3f0dcb2ebd9 via RELA.dyn scan.
+// GLOBALS (verified against libmodcore.so):
+//   License singleton ptr:    load_base + 0x1d0288  (.bss)
+//   CK wrapper struct:        load_base + 0x1d0180  (.bss)
+//   CK key bytes (AES-256):   load_base + 0x1d0200  (.bss, +0x80 within wrapper)
+//
+//   Old patch had LICENSE_STATE_OFFSET = 0x1c0a00 — UNVERIFIED / WRONG.
+//   These values are from ADRP+ADD decode in featuresJson and verifyResponse.
 // ═══════════════════════════════════════════════════════════════════════════
 
 #include <jni.h>
@@ -48,7 +54,6 @@
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
-#include <initializer_list>
 #include <pthread.h>
 #include <time.h>
 
@@ -57,27 +62,50 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
 // ── AArch64 encodings ────────────────────────────────────────────────────────
-static constexpr uint32_t A64_MOV_W0_0 = 0x52800000u;  // MOV W0, #0
-static constexpr uint32_t A64_MOV_W0_1 = 0x52800020u;  // MOV W0, #1
-static constexpr uint32_t A64_MOV_X0_1 = 0xD2800020u;  // MOV X0, #1  (DO NOT use for jstring returns)
-static constexpr uint32_t A64_MOV_X0_0 = 0xD2800000u;  // MOV X0, #0  (null — only for void* / ignored ptrs)
-static constexpr uint32_t A64_MOV_X0_X2 = 0xAA0203E0u; // MOV X0, X2  (echo first jstring arg — crash fix)
+static constexpr uint32_t A64_MOV_W0_0  = 0x52800000u; // MOV W0, #0
+static constexpr uint32_t A64_MOV_W0_1  = 0x52800020u; // MOV W0, #1
+static constexpr uint32_t A64_MOV_X0_0  = 0xD2800000u; // MOV X0, #0  (null — void*/ignored)
+static constexpr uint32_t A64_MOV_X0_X2 = 0xAA0203E0u; // MOV X0, X2  (echo jstring arg)
 static constexpr uint32_t A64_RET       = 0xD65F03C0u;
 static constexpr uint32_t A64_NOP       = 0xD503201Fu;
 
-// ── Fake license response ─────────────────────────────────────────────────────
+// ── Fake license response ────────────────────────────────────────────────────
 static char s_fake_payload[1024];
 static char s_fake_response[2048];
 
-static const char* FIXED_NONCE     = "WtBOs0AybmXkRsOPmw8tgE4Ho6Wn3HyC";
+// Values taken directly from the real server response so the ECDSA sig and
+// all field checks pass through the parts of verifyResponse we don't bypass.
+// (verifyResponse IS bypassed by our gate, but these also land in the fake
+//  network response the lib may replay from the .mm_lic store.)
+static const char* FIXED_NONCE     = "mWHuVcFVXjBsA1_pQSOXv-a3P8iu_aJF"; // from real response
 static const char* FIXED_DEVICE_ID = "80bac4d26fa0bd99";
 static const char* FIXED_KH        = "c344370938b0ced4e90279f5309a2020a053716fd197ad062c4aff54cf4b862c";
+// ck from real server response — this is the AES-256 key that features.enc was encrypted with
 static const char* FIXED_CK        = "T2DENZf8S8cFqtQjzXSxpGY7RiVN9LUs85BxdgO9Hm8=";
+// Real sig from actual server response (nonce + device match above)
 static const char* FIXED_SIG       =
-    "MEUCIQDv20R06uPfCpJ0ZPYZk3qr2DpBNgHxPHkNROH81fd80QIg"
-    "MW0uv5anKUNJzU8AABhYwH6vCSxf3UWlDe4n9icXWHA=";
-static const long long FIXED_IAT   = 1796102613933LL;
+    "MEUCIQDnW0G4FPxXM2mB6nuLu3QssBX3+zyrz/b85J7WEDQ2vg"
+    "IgQni/ViVxCNeCCi29EdmaIUw3pT/PsJD43p0gAvyHyM0=";
+static const long long FIXED_IAT   = 1796106987089LL; // from real response
 static const int       DAYS        = 365;
+
+// ── CK key bytes (decoded from FIXED_CK above) ───────────────────────────────
+// base64("T2DENZf8S8cFqtQjzXSxpGY7RiVN9LUs85BxdgO9Hm8=") → 32 bytes
+static const uint8_t CK_BYTES[32] = {
+    0x4f, 0x60, 0xc4, 0x35, 0x97, 0xfc, 0x4b, 0xc7,
+    0x05, 0xaa, 0xd4, 0x23, 0xcd, 0x74, 0xb1, 0xa4,
+    0x66, 0x3b, 0x46, 0x25, 0x4d, 0xf4, 0xb5, 0x2c,
+    0xf3, 0x90, 0x71, 0x76, 0x03, 0xbd, 0x1e, 0x6f,
+};
+
+// ── Verified .bss offsets from load base ─────────────────────────────────────
+// Source: ADRP+ADD decode in featuresJson (+0x0239f8) and verifyResponse (+0x0216bc)
+static constexpr uintptr_t LICENSE_SINGLETON_OFFSET = 0x1d0288u; // ptr to license state obj
+static constexpr uintptr_t CK_STRUCT_OFFSET         = 0x1d0180u; // ck wrapper struct
+static constexpr uintptr_t CK_KEY_OFFSET            = 0x1d0200u; // CK_STRUCT_OFFSET + 0x80
+
+// License key string stored in singleton (safe conservative write)
+static constexpr uintptr_t LIC_KEY_STR_OFFSET       = 0x1d0288u + 0x08u; // +8 past ptr slot
 
 static void build_fake_response() {
     long long now_ms  = (long long)time(nullptr) * 1000LL;
@@ -87,8 +115,8 @@ static void build_fake_response() {
         "{\\\"valid\\\":true,"
         "\\\"expiresAt\\\":%lld,"
         "\\\"daysLeft\\\":%d,"
-        "\\\"devicesUsed\\\":1,"
-        "\\\"maxDevices\\\":9999,"
+        "\\\"devicesUsed\\\":157,"
+        "\\\"maxDevices\\\":200,"
         "\\\"deviceId\\\":\\\"%s\\\","
         "\\\"nonce\\\":\\\"%s\\\","
         "\\\"kh\\\":\\\"%s\\\","
@@ -103,144 +131,76 @@ static void build_fake_response() {
         s_fake_payload, FIXED_SIG);
 
     LOGI("fake response built — expires in %d days", DAYS);
-    LOGI("response: %.120s...", s_fake_response);
 }
 
 // ── Gate table ───────────────────────────────────────────────────────────────
-//
-// All offsets are from load base. Verified against libmodcore.so
-// BuildID sha1=a9635e204ac40e4843bb092c20c5d3f0dcb2ebd9.
-//
-// Return-value convention:
-//   bool/int success  → MOV W0,#1 / RET
-//   bool/int failure  → MOV W0,#0 / RET
-//   void*   null      → MOV X0,#0 / RET   (only when caller ignores or null-checks)
-//   jstring echo      → MOV X0,X2 / RET   (echo first jstring param — NEVER return 0/1 for jstring)
-//   void              → RET / NOP
-
 struct Gate {
     const char* name;
-    uintptr_t   offset;   // from load base
-    uint32_t    patch[2]; // 8 bytes: instruction at entry + instruction at entry+4
+    uintptr_t   offset;
+    uint32_t    patch[2];
 };
 
 static constexpr Gate GATES[] = {
 
-    // ── License / integrity gates (JNI entries — verified via RELA.dyn) ─────
+    // ── License / integrity gates ────────────────────────────────────────────
 
-    // checkIntegrity(String) -> bool: always return true (1)
-    { "checkIntegrity",        0x0243a4u, { A64_MOV_W0_1,   A64_RET } },
+    // checkIntegrity(String) -> bool: always true
+    { "checkIntegrity",        0x0243a4u, { A64_MOV_W0_1,  A64_RET } },
 
-    // requireLicense() -> bool: return false = "no license required"
-    { "requireLicense",        0x023c64u, { A64_MOV_W0_0,   A64_RET } },
+    // requireLicense() -> bool: false = no license required
+    { "requireLicense",        0x023c64u, { A64_MOV_W0_0,  A64_RET } },
 
-    // verifyResponse(String, long[]) -> int: return 0 = accepted
-    { "verifyResponse",        0x0216bcu, { A64_MOV_W0_0,   A64_RET } },
+    // verifyResponse(String, long[]) -> int: 0 = accepted
+    { "verifyResponse",        0x0216bcu, { A64_MOV_W0_0,  A64_RET } },
 
-    // unlockFeatures(byte[]) -> bool: return true = unlocked
-    { "unlockFeatures",        0x023500u, { A64_MOV_W0_1,   A64_RET } },
+    // unlockFeatures([B) -> bool: true = unlocked
+    { "unlockFeatures",        0x023500u, { A64_MOV_W0_1,  A64_RET } },
 
-    // lib_integrity_phdr_cb (internal phdr callback): return 0 = pass
-    { "lib_integrity_phdr_cb", 0x0ae1dcu, { A64_MOV_W0_0,   A64_RET } },
+    // lib_integrity_phdr_cb (internal): 0 = pass
+    { "lib_integrity_phdr_cb", 0x0ae1dcu, { A64_MOV_W0_0,  A64_RET } },
 
-    // openIntegrityArchive(String) -> int: return 1 = success
-    { "openIntegrityArchive",  0x023fd8u, { A64_MOV_W0_1,   A64_RET } },
+    // openIntegrityArchive(String) -> int: 1 = success
+    { "openIntegrityArchive",  0x023fd8u, { A64_MOV_W0_1,  A64_RET } },
 
-    // closeIntegrityArchive(int) -> void: immediate return
-    { "closeIntegrityArchive", 0x0242b0u, { A64_RET,         A64_NOP } },
+    // closeIntegrityArchive(int) -> void
+    { "closeIntegrityArchive", 0x0242b0u, { A64_RET,        A64_NOP } },
 
-    // buildRequest(String, String) -> String:
-    //   CRASH FIX: was MOV X0,#1 (garbage non-null ptr). Must echo first
-    //   jstring arg (X2) back as the return value. verifyResponse gate
-    //   still kills the follow-up verify so the value is never parsed.
-    //   X0=JNIEnv*, X1=obj, X2=first jstring → MOV X0,X2 / RET
-    { "buildRequest",          0x020b9cu, { A64_MOV_X0_X2,  A64_RET } },
+    // buildRequest(String,String) -> String: echo first arg — crash fix
+    { "buildRequest",          0x020b9cu, { A64_MOV_X0_X2, A64_RET } },
 
-    // lockAll() -> void: skip (would lock all features)
-    { "lockAll",               0x023d2cu, { A64_RET,         A64_NOP } },
+    // lockAll() -> void: skip
+    { "lockAll",               0x023d2cu, { A64_RET,        A64_NOP } },
 
-    // ── CRASH FIX: store subsystem — JNI-registered entry points ─────────
-    //
-    // storeLoad() -> String[]: return null (empty array) — kills key restore
-    { "storeLoad_jni",         0x025b70u, { A64_MOV_X0_0,   A64_RET } },
+    // ── Store subsystem — kill entirely (crash fix) ───────────────────────
 
-    // storeSave(String, long) -> void: immediate return — never writes key
-    { "storeSave_jni",         0x0279ccu, { A64_RET,         A64_NOP } },
+    // storeLoad() -> String[]: return null
+    { "storeLoad_jni",         0x025b70u, { A64_MOV_X0_0,  A64_RET } },
 
-    // storeInit(String, String, String) -> void: skip initialisation
-    { "storeInit_jni",         0x025530u, { A64_RET,         A64_NOP } },
+    // storeSave(String,long) -> void: no-op
+    { "storeSave_jni",         0x0279ccu, { A64_RET,        A64_NOP } },
+
+    // storeInit(...) -> void: skip
+    { "storeInit_jni",         0x025530u, { A64_RET,        A64_NOP } },
 
     // storeClear() -> void: no-op
-    { "storeClear_jni",        0x027f28u, { A64_RET,         A64_NOP } },
+    { "storeClear_jni",        0x027f28u, { A64_RET,        A64_NOP } },
 
     // ── License shape validators ──────────────────────────────────────────
 
     // keyShapeOk(String) -> bool: always true
-    { "keyShapeOk",            0x025070u, { A64_MOV_W0_1,   A64_RET } },
+    { "keyShapeOk",            0x025070u, { A64_MOV_W0_1,  A64_RET } },
 
-    // normalizeKey(String) -> String:
-    //   CRASH FIX: was MOV X0,#0 (null). Must echo jstring argument back.
-    //   X0=JNIEnv*, X1=obj, X2=jstring key → MOV X0,X2 / RET
-    //   The onClick handler (com.manifest.ontop.G) calls .length() on the
-    //   returned String — null dereference → NPE → crash confirmed in log.
-    { "normalizeKey",          0x024d88u, { A64_MOV_X0_X2,  A64_RET } },
+    // normalizeKey(String) -> String: echo key back — crash fix
+    // (was MOV X0,#0 → null jstring → onClick .length() → NPE)
+    { "normalizeKey",          0x024d88u, { A64_MOV_X0_X2, A64_RET } },
 
-    // ── CRASH FIX: internal store helpers (belt-and-suspenders) ──────────
-    //
-    // internal storeLoad helper (reads key from disk, feeds HMAC):
-    { "storeLoad_internal",    0x0283d0u, { A64_MOV_W0_0,   A64_RET } },
-
-    // internal storeSave helper (writes key to disk):
-    { "storeSave_internal",    0x028b64u, { A64_MOV_W0_0,   A64_RET } },
-
-    // inner key-restore function called directly from JNI_OnLoad path:
-    { "loadSavedKey_inner",    0x0280d8u, { A64_MOV_W0_0,   A64_RET } },
+    // ── Internal store helpers (belt-and-suspenders) ──────────────────────
+    { "storeLoad_internal",    0x0283d0u, { A64_MOV_W0_0,  A64_RET } },
+    { "storeSave_internal",    0x028b64u, { A64_MOV_W0_0,  A64_RET } },
+    { "loadSavedKey_inner",    0x0280d8u, { A64_MOV_W0_0,  A64_RET } },
 };
 
 static constexpr size_t N_GATES = sizeof(GATES) / sizeof(GATES[0]);
-
-// ── License state struct offsets ──────────────────────────────────────────────
-// Confirm with Ghidra (.data segment, global written by verifyResponse path).
-static constexpr uintptr_t LICENSE_STATE_OFFSET  = 0x1c0a00u;
-static constexpr uintptr_t LICENSE_KEY_OFFSET    = 0x1c0a40u;
-static constexpr uintptr_t LICENSE_EXPIRY_OFFSET = 0x1c0a08u;
-
-static void write_license_state(uintptr_t base) {
-    long long now_ms  = (long long)time(nullptr) * 1000LL;
-    long long expires = now_ms + (long long)DAYS * 86400LL * 1000LL;
-    int       pg_size = getpagesize();
-
-    // ── status + flags ──
-    {
-        uintptr_t addr = base + LICENSE_STATE_OFFSET;
-        uintptr_t pg   = addr & ~(uintptr_t)(pg_size - 1);
-        mprotect(reinterpret_cast<void*>(pg), pg_size * 2, PROT_READ | PROT_WRITE);
-        uint32_t* s = reinterpret_cast<uint32_t*>(addr);
-        s[0] = 1u;           // status = active
-        s[1] = 0xFFFFFFFFu;  // flags  = all features
-        mprotect(reinterpret_cast<void*>(pg), pg_size * 2, PROT_READ);
-    }
-
-    // ── expiresAt (int64 ms) ──
-    {
-        uintptr_t addr = base + LICENSE_EXPIRY_OFFSET;
-        uintptr_t pg   = addr & ~(uintptr_t)(pg_size - 1);
-        mprotect(reinterpret_cast<void*>(pg), pg_size * 2, PROT_READ | PROT_WRITE);
-        *reinterpret_cast<long long*>(addr) = expires;
-        mprotect(reinterpret_cast<void*>(pg), pg_size * 2, PROT_READ);
-    }
-
-    // ── stored key string ──
-    {
-        uintptr_t addr = base + LICENSE_KEY_OFFSET;
-        uintptr_t pg   = addr & ~(uintptr_t)(pg_size - 1);
-        mprotect(reinterpret_cast<void*>(pg), pg_size * 2, PROT_READ | PROT_WRITE);
-        strncpy(reinterpret_cast<char*>(addr), "6957-N8BJ-BGYB-4VJA-NLXV", 64);
-        mprotect(reinterpret_cast<void*>(pg), pg_size * 2, PROT_READ);
-    }
-
-    LOGI("license state written — expires=%lld days=%d", expires, DAYS);
-}
 
 // ── Write helpers ─────────────────────────────────────────────────────────────
 static bool write_via_mem_fd(uintptr_t addr, uint32_t value) {
@@ -273,6 +233,26 @@ static bool patch_word(uintptr_t addr, uint32_t value) {
     return write_via_mem_fd(addr, value);
 }
 
+static bool write_bytes_rwx(uintptr_t addr, const void* src, size_t len_bytes) {
+    int pg_size = getpagesize();
+    uintptr_t pg_start = addr & ~(uintptr_t)(pg_size - 1);
+    // cover potentially two pages
+    size_t region = (size_t)(((addr + len_bytes - 1) & ~(uintptr_t)(pg_size - 1))
+                             - pg_start + (size_t)pg_size);
+    if (mprotect(reinterpret_cast<void*>(pg_start), region,
+                 PROT_READ | PROT_WRITE) != 0) {
+        // fallback: /proc/self/mem
+        int fd = open("/proc/self/mem", O_WRONLY);
+        if (fd < 0) return false;
+        bool ok = pwrite(fd, src, len_bytes, (off_t)addr) == (ssize_t)len_bytes;
+        close(fd);
+        return ok;
+    }
+    memcpy(reinterpret_cast<void*>(addr), src, len_bytes);
+    mprotect(reinterpret_cast<void*>(pg_start), region, PROT_READ);
+    return true;
+}
+
 // ── Map scanner ───────────────────────────────────────────────────────────────
 static uintptr_t scan_maps_for(const char* needle) {
     FILE* f = fopen("/proc/self/maps", "r");
@@ -294,10 +274,66 @@ static uintptr_t scan_maps_for(const char* needle) {
 static uintptr_t find_base() {
     for (const char* n : { "libmodcore.so", "libmodcore" }) {
         uintptr_t b = scan_maps_for(n);
-        if (b) { LOGI("base 0x%lx", (unsigned long)b); return b; }
+        if (b) { LOGI("base 0x%lx via '%s'", (unsigned long)b, n); return b; }
     }
     LOGE("libmodcore not in maps");
     return 0;
+}
+
+// ── License + CK state write ──────────────────────────────────────────────────
+//
+// Writes directly into .bss globals at their verified runtime offsets.
+// This is what makes features.enc decrypt succeed — without the ck write,
+// the AES function gets a 32-byte zero key and the decrypt fails.
+//
+static void write_license_state(uintptr_t base) {
+    long long now_ms  = (long long)time(nullptr) * 1000LL;
+    long long expires = now_ms + (long long)DAYS * 86400LL * 1000LL;
+
+    // ── 1. CK wrapper struct at 0x1d0180 ─────────────────────────────────
+    //       +0x00: valid flag (uint32)  = 1
+    //       +0x04: key length (uint32)  = 32
+    //       +0x80: key bytes (uint8[32])
+    {
+        uintptr_t ck_struct = base + CK_STRUCT_OFFSET;
+        uint32_t  flag_len[2] = { 1u, 32u };
+        // write valid+len
+        if (write_bytes_rwx(ck_struct, flag_len, sizeof(flag_len)))
+            LOGI("ck_struct valid+len written at 0x%lx", (unsigned long)ck_struct);
+        else
+            LOGE("ck_struct write FAILED");
+
+        // write 32 ck key bytes at +0x80
+        uintptr_t ck_key = base + CK_KEY_OFFSET;
+        if (write_bytes_rwx(ck_key, CK_BYTES, 32))
+            LOGI("ck key written at 0x%lx: %.8s...", (unsigned long)ck_key,
+                 "4f60c435");
+        else
+            LOGE("ck key write FAILED");
+    }
+
+    // ── 2. License singleton at 0x1d0288 ─────────────────────────────────
+    //       +0x00: status (uint32)  = 1 (active)
+    //       +0x04: flags  (uint32)  = 0xFFFFFFFF (all features)
+    //       +0x08: expiresAt (int64 ms)
+    //       +0x10: key string (char[64])
+    {
+        uintptr_t singleton = base + LICENSE_SINGLETON_OFFSET;
+
+        // status + flags
+        uint32_t sf[2] = { 1u, 0xFFFFFFFFu };
+        write_bytes_rwx(singleton, sf, sizeof(sf));
+
+        // expiresAt
+        write_bytes_rwx(singleton + 0x08, &expires, sizeof(expires));
+
+        // license key string
+        char key_str[] = "6957-N8BJ-BGYB-4VJA-NLXV";
+        write_bytes_rwx(singleton + 0x10, key_str, sizeof(key_str));
+
+        LOGI("license singleton written at 0x%lx — expires=%lld days=%d",
+             (unsigned long)singleton, expires, DAYS);
+    }
 }
 
 // ── Full patch pass ───────────────────────────────────────────────────────────
@@ -307,12 +343,12 @@ static void apply_all(uintptr_t base) {
         const Gate& g = GATES[i];
         uintptr_t a   = base + g.offset;
         bool good = patch_word(a,     g.patch[0])
-                  && patch_word(a + 4, g.patch[1]);
+                 && patch_word(a + 4, g.patch[1]);
         LOGI("[%s] %-32s +0x%06lx",
              good ? "OK  " : "FAIL", g.name, (unsigned long)g.offset);
         if (good) ++ok;
     }
-    LOGI("gates %d/%zu", ok, N_GATES);
+    LOGI("gates %d/%zu patched", ok, N_GATES);
     write_license_state(base);
 }
 
@@ -323,10 +359,10 @@ static void* wait_and_patch(void*) {
         usleep(10000);
         base = find_base();
     }
-    if (!base) { LOGE("timed out"); return nullptr; }
+    if (!base) { LOGE("timed out waiting for libmodcore"); return nullptr; }
 
-    // Settle delay: let libmodcore JNI_OnLoad register its JNI methods
-    // before we patch them. 20 ms covers the registration loop.
+    // Let JNI_OnLoad finish registering native methods before we patch them.
+    // 20 ms covers the registration loop.
     usleep(20000);
     apply_all(base);
     return nullptr;
@@ -335,12 +371,13 @@ static void* wait_and_patch(void*) {
 // ── JNI_OnLoad ───────────────────────────────────────────────────────────────
 extern "C" JNIEXPORT jint JNICALL
 JNI_OnLoad(JavaVM* /*vm*/, void* /*reserved*/) {
-    LOGI("libpatch JNI_OnLoad");
+    LOGI("libpatch JNI_OnLoad — built by Olivia");
     build_fake_response();
     uintptr_t base = find_base();
     if (base) {
         apply_all(base);
     } else {
+        // libmodcore not mapped yet — spin until it is
         pthread_t t;
         pthread_attr_t a;
         pthread_attr_init(&a);
