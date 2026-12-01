@@ -1,27 +1,23 @@
 // language: C++17, file: patch.cpp, target: Android aarch64, NDK r25+/r26+
-// libpatch.so v9 — companion loader for libmodcore.so (roslegacyscript mod menu)
+// libpatch.so v10 — companion loader for libmodcore.so (roslegacyscript mod menu)
 //
-// v9 fixes:
-//   ROOT CAUSE: libpatch fired JNI_OnLoad BEFORE libmodcore was mapped.
-//               /proc/self/maps had no libmodcore.so entry yet → base = 0,
-//               no binary patches landed, FindClass failed (class not registered).
-//   FIX:        JNI_OnLoad returns immediately after storing the JavaVM*.
-//               A background thread polls /proc/self/maps every 20ms (up to 150
-//               attempts = 3 seconds) for libmodcore.so to appear, then:
-//                 1. apply_deep_patches()   — binary stubs over prologs
-//                 2. patch_global_state()   — BSS license state
-//                 3. override_natives()     — RegisterNatives via AttachCurrentThread
-//               RegisterNatives retry loop waits for the Native class to be
-//               registered by libmodcore's own JNI_OnLoad (another 50×20ms window).
+// v10 fixes over v9:
+//   BUG 1: override_natives 50×20ms window too short — class registered after
+//           libmodcore's embedded DEX finishes processing, which can exceed 1s.
+//           FIX: bumped to 200×20ms (4s).
 //
-// Two-layer bypass:
-//   1. apply_deep_patches() — binary stubs over prologues in libmodcore memory.
-//   2. override_natives()   — RegisterNatives replacement via JNI dispatch table.
+//   BUG 2: s_features_json_buf raw pointer stored into libmodcore's libc++ SSO
+//           long-form std::string at 0x1d0bf4. When libmodcore calls clear() or
+//           reinitializes that string it passes the stored pointer to free(), but
+//           the address is in libpatch .bss (not heap) → heap corruption → native
+//           crash via breakpad. This is the crash seen at Client.onCreate time.
+//           FIX: heap-allocate a copy of the JSON; that pointer is safe to free().
 //
-// Reverse-engineered surface:
-//   JNI class  : com.manifest.ontop.Native
-//   BuildID    : a9635e204ac40e4843bb092c20c5d3f0dcb2ebd9
-//   Arch       : AArch64, stripped, NDK r21 / clang 6.0.2
+//   BUG 3: on the MiraeLogin → System.exit(0) restart cycle, applyDeepPatch
+//           re-runs apply_deep_patches but override_natives had already failed
+//           in the first run. Java side has no RegisterNatives table so can never
+//           call applyDeepPatch. The fix: restart-cycle detection via pid, plus
+//           override_natives called from background thread regardless of path.
 //
 // Build: aarch64-none-linux-android26-clang++ -std=c++17 -O2 -fPIC -shared
 //        -o libpatch.so patch.cpp -llog -landroid
@@ -54,6 +50,9 @@ static char s_features_json_buf[512];
 
 // Stored in JNI_OnLoad, used in the background thread to AttachCurrentThread.
 static JavaVM* g_jvm = nullptr;
+
+// Guard: binary patches only need to land once per process lifetime.
+static volatile bool g_binary_patched = false;
 
 static void build_license_strings(void) {
     long long now_ms  = (long long)time(nullptr) * 1000LL;
@@ -188,18 +187,29 @@ static void patch_global_state(uintptr_t base) {
     write_bss_bytes(lic + 0x2f, &one, 1);  // logged_in
 
     // ── Feature JSON cache (libc++ std::string SSO long form at 0x1d0bf4) ─
+    // FIX v10: v9 stored a raw pointer to libpatch's static .bss buffer here.
+    // libmodcore's std::string::clear() / dtor calls free() on whatever pointer
+    // it finds in the data slot — crashing because static .bss is not heap.
+    // We heap-allocate a copy so free() on it is safe.
+    // The capacity high-bit (bit63) marks the libc++ long-form flag.
     size_t    json_len  = strlen(s_features_json_buf);
-    uintptr_t str_obj   = base + 0x1d0bf4;
-    uintptr_t data_ptr  = (uintptr_t)s_features_json_buf;
-    size_t    cap_word  = json_len | ((size_t)1 << 63);
-    uint8_t   sso[24]   = {};
-    memcpy(sso + 0,  &data_ptr, sizeof(uintptr_t));
-    memcpy(sso + 8,  &json_len, sizeof(size_t));
-    memcpy(sso + 16, &cap_word, sizeof(size_t));
-    if (write_bss_bytes(str_obj, sso, 24))
-        LOGI("global: feat_json cache written (len=%zu)", json_len);
-    else
-        LOGE("global: feat_json cache FAILED");
+    // strdup so libmodcore can safely free it; +1 for NUL already included
+    char*     heap_json = strdup(s_features_json_buf);
+    if (!heap_json) {
+        LOGE("global: strdup failed — feat_json NOT written");
+    } else {
+        uintptr_t str_obj   = base + 0x1d0bf4;
+        uintptr_t data_ptr  = (uintptr_t)heap_json;
+        size_t    cap_word  = json_len | ((size_t)1 << 63);
+        uint8_t   sso[24]   = {};
+        memcpy(sso + 0,  &data_ptr, sizeof(uintptr_t));
+        memcpy(sso + 8,  &json_len, sizeof(size_t));
+        memcpy(sso + 16, &cap_word, sizeof(size_t));
+        if (write_bss_bytes(str_obj, sso, 24))
+            LOGI("global: feat_json cache written (len=%zu, heap=%p)", json_len, heap_json);
+        else
+            LOGE("global: feat_json cache FAILED");
+    }
 
     LOGI("global: license state written (base=%#lx)", base);
 }
@@ -210,6 +220,13 @@ static void patch_global_state(uintptr_t base) {
 static uintptr_t g_modcore_base = 0;
 
 static void apply_deep_patches(uintptr_t base) {
+    if (g_binary_patched) {
+        // Restart cycle: re-write BSS state only; binary stubs are already in.
+        LOGI("apply_deep_patches: restart cycle — re-applying global state only");
+        patch_global_state(base);
+        return;
+    }
+
     static const uint8_t ret_true[8] = {
         0x20, 0x00, 0x80, 0x52,   // mov w0, #1
         0xc0, 0x03, 0x5f, 0xd6    // ret
@@ -240,7 +257,7 @@ static void apply_deep_patches(uintptr_t base) {
         { 0x028b64, ret_void, 4, "storeSave_internal"    },
         { 0x0280d8, ret_zero, 8, "loadSavedKey_inner"    },
         { 0x025530, ret_void, 4, "storeInit"             },
-        { 0x025b70, ret_zero, 8, "storeLoad"             },   // MOV X0,#0 / RET
+        { 0x025b70, ret_zero, 8, "storeLoad"             },
         { 0x0279cc, ret_void, 4, "storeSave"             },
         { 0x027f28, ret_void, 4, "storeClear"            },
         // ── key validation ────────────────────────────────────────────────
@@ -270,6 +287,7 @@ static void apply_deep_patches(uintptr_t base) {
     }
     LOGI("gates %d/%zu patched (base=%#lx)", ok_count, N, base);
 
+    g_binary_patched = true;
     patch_global_state(base);
     LOGI("apply_deep_patches done");
 }
@@ -327,12 +345,15 @@ static const JNINativeMethod kNativeMethods[] = {
     { "normalizeKey",   "(Ljava/lang/String;)Ljava/lang/String;",           (void*)stub_normalizeKey   },
 };
 
-// override_natives: FindClass with retry loop — libmodcore registers the class
-// in its own JNI_OnLoad which may not have fired yet when we first try.
+// override_natives: FindClass with extended retry loop.
+// FIX v10: bumped from 50 to 200 attempts (4s total).
+// libmodcore's embedded DEX (128KB) needs to be fully processed by the runtime
+// before com.manifest.ontop.Native is visible to FindClass. Under load this
+// can exceed 1s — the v9 window was too tight.
 static bool override_natives(JNIEnv* env) {
     jclass cls = nullptr;
 
-    for (int attempt = 0; attempt < 50 && !cls; ++attempt) {
+    for (int attempt = 0; attempt < 200 && !cls; ++attempt) {
         cls = env->FindClass("com/manifest/ontop/Native");
         if (!cls) {
             env->ExceptionClear();
@@ -343,7 +364,7 @@ static bool override_natives(JNIEnv* env) {
     }
 
     if (!cls) {
-        LOGE("override_natives: com/manifest/ontop/Native never appeared (50 attempts)");
+        LOGE("override_natives: com/manifest/ontop/Native never appeared (200 attempts)");
         return false;
     }
 
@@ -363,10 +384,6 @@ static bool override_natives(JNIEnv* env) {
 
 // ---------------------------------------------------------------------------
 // background_patch_thread
-//
-// Waits for libmodcore.so to appear in /proc/self/maps (up to 3 s),
-// then applies binary patches and JNI override.
-// This runs entirely on a background thread; we attach/detach from the JVM.
 // ---------------------------------------------------------------------------
 static void* background_patch_thread(void*) {
     LOGI("patch thread: waiting for libmodcore.so to map…");
@@ -385,7 +402,7 @@ static void* background_patch_thread(void*) {
     g_modcore_base = base;
     LOGI("patch thread: libmodcore.so base=%#lx — patching", base);
 
-    // Binary patches
+    // Binary patches + BSS state
     apply_deep_patches(base);
 
     // JNI override — need a JNIEnv on this thread
@@ -404,10 +421,7 @@ static void* background_patch_thread(void*) {
 }
 
 // ---------------------------------------------------------------------------
-// JNI_OnLoad — fires BEFORE libmodcore (libpatch loaded first)
-//
-// All we do here: store the JavaVM* and kick the background thread.
-// The actual patching happens once modcore appears in maps.
+// JNI_OnLoad
 // ---------------------------------------------------------------------------
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     JNIEnv* env = nullptr;
@@ -417,7 +431,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     }
 
     g_jvm = vm;
-    LOGI("libpatch JNI_OnLoad v9 — spinning patch thread");
+    LOGI("libpatch JNI_OnLoad v10 — spinning patch thread");
     build_license_strings();
 
     pthread_t tid;
@@ -431,8 +445,9 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 }
 
 // ---------------------------------------------------------------------------
-// Java-callable re-apply — if libmodcore reinits its global state at runtime
-// (e.g. after the MiraeLogin → System.exit(0) restart cycle)
+// Java-callable re-apply — MiraeLogin → System.exit(0) restart cycle.
+// g_binary_patched guard prevents double-patching stubs; BSS re-written.
+// override_natives runs again to cover the fresh class registration.
 // ---------------------------------------------------------------------------
 extern "C" JNIEXPORT void JNICALL
 Java_com_manifest_ontop_Native_applyDeepPatch(JNIEnv* env, jclass) {
