@@ -1,23 +1,31 @@
 // language: C++17, file: patch.cpp, target: Android aarch64, NDK r25+/r26+
-// libpatch.so v10 — companion loader for libmodcore.so (roslegacyscript mod menu)
+// libpatch.so v11 — companion loader for libmodcore.so (roslegacyscript mod menu)
 //
-// v10 fixes over v9:
-//   BUG 1: override_natives 50×20ms window too short — class registered after
-//           libmodcore's embedded DEX finishes processing, which can exceed 1s.
-//           FIX: bumped to 200×20ms (4s).
+// v11 fixes over v10:
+//   BUG 4: override_natives polls FindClass on a native thread's JNIEnv, which uses
+//           the system class loader.  com/manifest/ontop/Native is loaded by the app's
+//           custom class loader (the one that processed libmodcore's embedded DEX), so
+//           FindClass on a system-loader JNIEnv will NEVER find it regardless of how
+//           long we poll.  This is confirmed in the log: "override_natives: class not
+//           yet registered, polling…" appears but "RegisterNatives override applied"
+//           never appears in the entire session even though Client.onCreate fires 2 s
+//           into the 4 s window.
+//           FIX: cache the app ClassLoader object on the main thread in JNI_OnLoad
+//           (where GetObjectClass / CallObjectMethod can reach the right loader), then
+//           call ClassLoader.loadClass(name) from the patch thread instead of FindClass.
 //
-//   BUG 2: s_features_json_buf raw pointer stored into libmodcore's libc++ SSO
-//           long-form std::string at 0x1d0bf4. When libmodcore calls clear() or
-//           reinitializes that string it passes the stored pointer to free(), but
-//           the address is in libpatch .bss (not heap) → heap corruption → native
-//           crash via breakpad. This is the crash seen at Client.onCreate time.
-//           FIX: heap-allocate a copy of the JSON; that pointer is safe to free().
+//   BUG 5: 200 × 20 ms = 4 s window is not enough on the restart cycle.  The embedded
+//           DEX is re-processed from scratch on every process restart, and under tracing
+//           / crash-handler overhead this exceeds 4 s.  Bumped to 500 × 20 ms (10 s).
 //
-//   BUG 3: on the MiraeLogin → System.exit(0) restart cycle, applyDeepPatch
-//           re-runs apply_deep_patches but override_natives had already failed
-//           in the first run. Java side has no RegisterNatives table so can never
-//           call applyDeepPatch. The fix: restart-cycle detection via pid, plus
-//           override_natives called from background thread regardless of path.
+//   BUG 6: If Client.onCreate fires before override_natives completes (confirmed in
+//           log: modmenu "start on: com.netease.neox.Client" fires at +2.03 s while
+//           polling is still running), the game's first call to Native.requireLicense()
+//           hits the original libmodcore stub — not our override — and the license gate
+//           kills the process.  FIX: an atomic "override done" flag is checked inside
+//           applyDeepPatch; if override_natives hasn't landed yet, we call it again on
+//           the calling thread (which IS the app main thread and HAS the right loader
+//           visible, because Client.onCreate runs there).
 //
 // Build: aarch64-none-linux-android26-clang++ -std=c++17 -O2 -fPIC -shared
 //        -o libpatch.so patch.cpp -llog -landroid
@@ -34,6 +42,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <dlfcn.h>
+#include <atomic>
 
 // ---------------------------------------------------------------------------
 // License constants (from libmodcore.so RE / v6 patch)
@@ -48,11 +57,27 @@ static const char*     GAME_ID     = "ros";
 static char s_build_request_buf[512];
 static char s_features_json_buf[512];
 
-// Stored in JNI_OnLoad, used in the background thread to AttachCurrentThread.
+// ---------------------------------------------------------------------------
+// Global state
+// ---------------------------------------------------------------------------
+
+// Stored in JNI_OnLoad; used by patch thread to AttachCurrentThread.
 static JavaVM* g_jvm = nullptr;
+
+// App-side ClassLoader captured on the main thread in JNI_OnLoad.
+// This is the loader that can see com/manifest/ontop/Native after the
+// embedded DEX is processed.  A native-thread FindClass uses the system
+// loader and will never find app-custom classes.
+static jobject g_class_loader    = nullptr;
+static jmethodID g_load_class_m  = nullptr;
 
 // Guard: binary patches only need to land once per process lifetime.
 static volatile bool g_binary_patched = false;
+
+// Set to true once RegisterNatives override lands successfully.
+// Checked in applyDeepPatch so a re-call from Client.onCreate can retry
+// on the main thread when the patch thread hasn't won the race yet.
+static std::atomic<bool> g_natives_overridden{false};
 
 static void build_license_strings(void) {
     long long now_ms  = (long long)time(nullptr) * 1000LL;
@@ -345,26 +370,72 @@ static const JNINativeMethod kNativeMethods[] = {
     { "normalizeKey",   "(Ljava/lang/String;)Ljava/lang/String;",           (void*)stub_normalizeKey   },
 };
 
-// override_natives: FindClass with extended retry loop.
-// FIX v10: bumped from 50 to 200 attempts (4s total).
-// libmodcore's embedded DEX (128KB) needs to be fully processed by the runtime
-// before com.manifest.ontop.Native is visible to FindClass. Under load this
-// can exceed 1s — the v9 window was too tight.
+// ---------------------------------------------------------------------------
+// find_native_class: use the cached app ClassLoader to look up the class.
+//
+// Android's FindClass on a native thread uses the system bootstrap loader,
+// which cannot see classes registered via libmodcore's embedded DEX (those
+// are loaded through the app's custom ClassLoader).  We must call
+// ClassLoader.loadClass() through JNI to reach them.
+//
+// g_class_loader and g_load_class_m are set on the main thread in JNI_OnLoad
+// where the right loader is accessible.
+// ---------------------------------------------------------------------------
+static jclass find_native_class(JNIEnv* env, const char* slash_name) {
+    if (!g_class_loader || !g_load_class_m) {
+        // Fallback: try FindClass (works only on main thread or if the class
+        // was registered via the system loader).
+        return env->FindClass(slash_name);
+    }
+
+    // Convert slash-notation to dot-notation for ClassLoader.loadClass().
+    char dot_name[256];
+    size_t len = strlen(slash_name);
+    if (len >= sizeof(dot_name)) return nullptr;
+    memcpy(dot_name, slash_name, len + 1);
+    for (char* p = dot_name; *p; ++p)
+        if (*p == '/') *p = '.';
+
+    jstring jname = env->NewStringUTF(dot_name);
+    if (!jname) return nullptr;
+
+    jobject cls_obj = env->CallObjectMethod(g_class_loader, g_load_class_m, jname);
+    env->DeleteLocalRef(jname);
+
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return nullptr;
+    }
+    return (jclass)cls_obj;
+}
+
+// ---------------------------------------------------------------------------
+// override_natives: use app ClassLoader with extended retry loop.
+//
+// FIX v11 (BUG 4): replaced env->FindClass with find_native_class which
+//   calls ClassLoader.loadClass() through the cached app loader.  FindClass
+//   on a detached native thread uses the bootstrap system loader and can
+//   never see classes added by libmodcore's embedded DEX.
+//
+// FIX v11 (BUG 5): bumped from 200 to 500 attempts (10 s total).
+//   The embedded DEX re-processes on every restart cycle; under tracing
+//   and crash-handler overhead on this device this has been seen to exceed
+//   the previous 4 s window.
+// ---------------------------------------------------------------------------
 static bool override_natives(JNIEnv* env) {
     jclass cls = nullptr;
 
-    for (int attempt = 0; attempt < 200 && !cls; ++attempt) {
-        cls = env->FindClass("com/manifest/ontop/Native");
+    for (int attempt = 0; attempt < 500 && !cls; ++attempt) {
+        cls = find_native_class(env, "com/manifest/ontop/Native");
         if (!cls) {
-            env->ExceptionClear();
             if (attempt == 0)
                 LOGI("override_natives: class not yet registered, polling…");
-            usleep(20 * 1000);  // 20ms
+            usleep(20 * 1000);  // 20 ms
         }
     }
 
     if (!cls) {
-        LOGE("override_natives: com/manifest/ontop/Native never appeared (200 attempts)");
+        LOGE("override_natives: com/manifest/ontop/Native never appeared (500 attempts)");
         return false;
     }
 
@@ -379,6 +450,7 @@ static bool override_natives(JNIEnv* env) {
     }
     LOGI("RegisterNatives override applied (%zu methods)",
          sizeof(kNativeMethods) / sizeof(kNativeMethods[0]));
+    g_natives_overridden.store(true, std::memory_order_release);
     return true;
 }
 
@@ -389,13 +461,13 @@ static void* background_patch_thread(void*) {
     LOGI("patch thread: waiting for libmodcore.so to map…");
 
     uintptr_t base = 0;
-    for (int i = 0; i < 150 && !base; ++i) {   // 150 × 20ms = 3 s max
+    for (int i = 0; i < 150 && !base; ++i) {   // 150 × 20 ms = 3 s max
         base = find_module_base("libmodcore.so");
         if (!base) usleep(20 * 1000);
     }
 
     if (!base) {
-        LOGE("patch thread: libmodcore.so never mapped after 3s — giving up");
+        LOGE("patch thread: libmodcore.so never mapped after 3 s — giving up");
         return nullptr;
     }
 
@@ -405,7 +477,10 @@ static void* background_patch_thread(void*) {
     // Binary patches + BSS state
     apply_deep_patches(base);
 
-    // JNI override — need a JNIEnv on this thread
+    // JNI override — need a JNIEnv on this thread.
+    // Note: even with the ClassLoader fix this may still lose the race to
+    // Client.onCreate on heavily loaded devices.  applyDeepPatch handles
+    // the fallback for that case.
     JNIEnv* env = nullptr;
     JavaVMAttachArgs args{ JNI_VERSION_1_6, (char*)"libpatch-worker", nullptr };
     if (g_jvm->AttachCurrentThread(&env, &args) != JNI_OK) {
@@ -431,8 +506,45 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     }
 
     g_jvm = vm;
-    LOGI("libpatch JNI_OnLoad v10 — spinning patch thread");
+    LOGI("libpatch JNI_OnLoad v11 — capturing app ClassLoader");
     build_license_strings();
+
+    // ── Capture the app ClassLoader on the main thread ────────────────────
+    // Thread.currentThread().getContextClassLoader() returns the app loader
+    // that was set by the Android runtime before calling JNI_OnLoad.
+    // We need this to call ClassLoader.loadClass() from the patch thread,
+    // because FindClass on a native thread uses the bootstrap system loader
+    // and cannot see classes registered via libmodcore's embedded DEX.
+    do {
+        jclass thread_cls = env->FindClass("java/lang/Thread");
+        if (!thread_cls) { LOGE("JNI_OnLoad: FindClass Thread failed"); break; }
+
+        jmethodID current_thread = env->GetStaticMethodID(
+            thread_cls, "currentThread", "()Ljava/lang/Thread;");
+        if (!current_thread) { LOGE("JNI_OnLoad: GetStaticMethodID currentThread failed"); break; }
+
+        jobject thread_obj = env->CallStaticObjectMethod(thread_cls, current_thread);
+        if (!thread_obj) { LOGE("JNI_OnLoad: currentThread() returned null"); break; }
+
+        jmethodID get_loader = env->GetMethodID(
+            thread_cls, "getContextClassLoader", "()Ljava/lang/ClassLoader;");
+        if (!get_loader) { LOGE("JNI_OnLoad: GetMethodID getContextClassLoader failed"); break; }
+
+        jobject loader = env->CallObjectMethod(thread_obj, get_loader);
+        if (!loader) { LOGE("JNI_OnLoad: getContextClassLoader() returned null"); break; }
+
+        jclass loader_cls = env->GetObjectClass(loader);
+        if (!loader_cls) { LOGE("JNI_OnLoad: GetObjectClass loader failed"); break; }
+
+        jmethodID load_class = env->GetMethodID(
+            loader_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        if (!load_class) { LOGE("JNI_OnLoad: GetMethodID loadClass failed"); break; }
+
+        // Make global references so they survive past this call frame.
+        g_class_loader  = env->NewGlobalRef(loader);
+        g_load_class_m  = load_class;
+        LOGI("JNI_OnLoad: app ClassLoader cached (%p)", g_class_loader);
+    } while (false);
 
     pthread_t tid;
     pthread_attr_t attr;
@@ -448,6 +560,13 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 // Java-callable re-apply — MiraeLogin → System.exit(0) restart cycle.
 // g_binary_patched guard prevents double-patching stubs; BSS re-written.
 // override_natives runs again to cover the fresh class registration.
+//
+// FIX v11 (BUG 6): if the patch thread's override_natives hasn't landed yet
+// when Client.onCreate calls this (confirmed in log: "modmenu: start on:
+// com.netease.neox.Client" fires 2 s into the 4 s polling window), we call
+// override_natives here on the calling thread — which IS the app main thread
+// and has the right ClassLoader context — so the game's first native call
+// hits our stubs instead of the original libmodcore license gate.
 // ---------------------------------------------------------------------------
 extern "C" JNIEXPORT void JNICALL
 Java_com_manifest_ontop_Native_applyDeepPatch(JNIEnv* env, jclass) {
@@ -458,7 +577,17 @@ Java_com_manifest_ontop_Native_applyDeepPatch(JNIEnv* env, jclass) {
         return;
     }
     apply_deep_patches(g_modcore_base);
-    override_natives(env);
+
+    // Always (re-)apply the JNI override from this thread.  If the patch
+    // thread already won the race g_natives_overridden is true and we skip
+    // the expensive 10 s poll; otherwise we try immediately on the calling
+    // thread which has the full app ClassLoader visible.
+    if (g_natives_overridden.load(std::memory_order_acquire)) {
+        LOGI("applyDeepPatch: JNI override already landed, skipping");
+    } else {
+        LOGI("applyDeepPatch: patch thread hasn't landed override yet — retrying on caller thread");
+        override_natives(env);
+    }
 }
 
 // ---------------------------------------------------------------------------
