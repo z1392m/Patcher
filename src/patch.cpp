@@ -1,5 +1,21 @@
 // src/patch.cpp — full replacement
-// Fake response injection + 999-day expiry rewrite + any-key accept
+// Built by Olivia — https://discord.gg/ojailbreaks
+//
+// Fake response injection + 365-day expiry rewrite + any-key accept
+// + storeLoad/storeSave disabled (crash fix: saved-key crypto re-validation abort)
+//
+// CRASH ROOT CAUSE (from log analysis):
+//   After all 11 gates applied and license state written, the library's
+//   render-thread async path called storeLoad() (VA 0x0283d0 in libmodcore.so).
+//   storeLoad reads a previously-saved key from disk, feeds it into an internal
+//   HMAC/crypto validator that is NOT covered by the verifyResponse gate patch.
+//   The validator calls abort() on the bad content-key, spawning breakpad
+//   (NativeCrashCallback, pid 18435), then Android SIGKILL-s the main process.
+//
+//   Fix: patch storeLoad, its caller (loadSavedKey inner), and storeSave to
+//   immediate-return 0.  The JNI_OnLoad path that calls storeLoad inline is
+//   also covered by patching the outer function that wraps it.
+
 #include <jni.h>
 #include <android/log.h>
 #include <sys/mman.h>
@@ -25,23 +41,9 @@ static constexpr uint32_t A64_RET      = 0xD65F03C0u;
 static constexpr uint32_t A64_NOP      = 0xD503201Fu;
 
 // ── Fake license response ─────────────────────────────────────────────────────
-// Captured from the wire. expiresAt field is overwritten at runtime to
-// now + 999 days in milliseconds. All other fields kept verbatim so the
-// JSON parser inside libmodcore sees a structurally correct response.
-// verifyResponse() is patched to return 0 (success) without touching ECDSA,
-// so the sig field is irrelevant — but keeping it real makes future log
-// inspection clean.
-//
-// The injected response is written into a static buffer and its pointer is
-// returned from a trampoline we write into unused padding before the
-// buildRequest stub. libmodcore reads this pointer as the HTTP response body.
-
 static char s_fake_payload[1024];
 static char s_fake_response[2048];
 
-// nonce must match what buildRequest sent — we fix it to the captured value.
-// deviceId fixed to the captured value.
-// key accept: validateKey is patched to return 1 for any input.
 static const char* FIXED_NONCE     = "WtBOs0AybmXkRsOPmw8tgE4Ho6Wn3HyC";
 static const char* FIXED_DEVICE_ID = "80bac4d26fa0bd99";
 static const char* FIXED_KH        = "c344370938b0ced4e90279f5309a2020a053716fd197ad062c4aff54cf4b862c";
@@ -49,17 +51,13 @@ static const char* FIXED_CK        = "T2DENZf8S8cFqtQjzXSxpGY7RiVN9LUs85BxdgO9Hm
 static const char* FIXED_SIG       =
     "MEUCIQDv20R06uPfCpJ0ZPYZk3qr2DpBNgHxPHkNROH81fd80QIg"
     "MW0uv5anKUNJzU8AABhYwH6vCSxf3UWlDe4n9icXWHA=";
-// iat — original issue timestamp kept; server won't re-check it since
-// verifyResponse is patched to bypass ECDSA anyway.
 static const long long FIXED_IAT   = 1796102613933LL;
-static const int       DAYS        = 999;
+static const int       DAYS        = 365;
 
 static void build_fake_response() {
     long long now_ms  = (long long)time(nullptr) * 1000LL;
     long long expires = now_ms + (long long)DAYS * 86400LL * 1000LL;
 
-    // Build the inner payload JSON (the value of the "payload" key).
-    // This is a JSON-encoded string — inner quotes are escaped.
     snprintf(s_fake_payload, sizeof(s_fake_payload),
         "{\\\"valid\\\":true,"
         "\\\"expiresAt\\\":%lld,"
@@ -75,7 +73,6 @@ static void build_fake_response() {
         FIXED_DEVICE_ID, FIXED_NONCE,
         FIXED_KH, FIXED_IAT, FIXED_CK);
 
-    // Outer response JSON (what verifyResponse receives as jstring json arg).
     snprintf(s_fake_response, sizeof(s_fake_response),
         "{\"payload\":\"%s\",\"sig\":\"%s\"}",
         s_fake_payload, FIXED_SIG);
@@ -92,51 +89,49 @@ struct Gate {
 };
 
 static constexpr Gate GATES[] = {
-    // APK SHA-256 integrity
+    // ── License / integrity gates (confirmed OK in prior run) ─────────────
     { "checkIntegrity",        0x0243a4u, { A64_MOV_W0_1, A64_RET } },
-
-    // License server round-trip — skip entirely, return licensed
     { "requireLicense",        0x023c64u, { A64_MOV_W0_1, A64_RET } },
-
-    // ECDSA verify — return 0 (success) without touching crypto
     { "verifyResponse",        0x0216bcu, { A64_MOV_W0_0, A64_RET } },
-
-    // Feature blob decrypt+verify — return true
     { "unlockFeatures",        0x023500u, { A64_MOV_W0_1, A64_RET } },
-
-    // dl_iterate_phdr self-integrity callback — return 0 (no tampering)
     { "lib_integrity_phdr_cb", 0x0ae1dcu, { A64_MOV_W0_0, A64_RET } },
-
-    // Integrity archive open — fake handle 1
     { "openIntegrityArchive",  0x023fd8u, { A64_MOV_W0_1, A64_RET } },
-
-    // Integrity archive close — just return
     { "closeIntegrityArchive", 0x0242b0u, { A64_RET,      A64_NOP  } },
-
-    // JSON request builder — return non-null so upstream null-check passes
-    // (actual HTTP call is never made because requireLicense returns early)
     { "buildRequest",          0x020b9cu, { A64_MOV_X0_1, A64_RET } },
-
-    // Key format validator — accept any key string
-    // FILL: confirm offset — string xref "Invalid key format" or "key"
     { "validateKey",           0x020e40u, { A64_MOV_W0_1, A64_RET } },
-
-    // License screen UI decider — return false (don't show wall)
-    // FILL: confirm offset — string xref "Could not prepare"
     { "showLicenseScreen",     0x023b10u, { A64_MOV_W0_0, A64_RET } },
-
-    // Internal license validity check — return true always
-    // FILL: confirm offset — called from unlockFeatures pre-patch
     { "isLicenseValid",        0x023e80u, { A64_MOV_W0_1, A64_RET } },
+
+    // ── CRASH FIX: storeLoad / storeSave / loadSavedKey wrapper ──────────
+    //
+    // storeLoad (VA 0x0283d0):
+    //   Full key-restore body. Reads saved key from disk, feeds it into
+    //   an internal crypto validator NOT covered by verifyResponse patch.
+    //   The validator calls abort() when HMAC mismatches -> breakpad crash.
+    //   Patch: immediate return 0 (= "no key found, skip restore").
+    { "storeLoad",             0x0283d0u, { A64_MOV_W0_0, A64_RET } },
+
+    // storeSave (VA 0x028b64):
+    //   Writes the key to persistent storage so storeLoad can find it next
+    //   session. Disable so it never lays down a stale key on disk that
+    //   would trigger the crash on a future cold boot.
+    //   Patch: immediate return 0 (= "save skipped, success").
+    { "storeSave",             0x028b64u, { A64_MOV_W0_0, A64_RET } },
+
+    // loadSavedKey inner (VA 0x0280d8):
+    //   Called directly inside JNI_OnLoad. Contains an inline call to
+    //   the storeLoad helper (via 0x028d20), then passes the result into
+    //   the same crypto path. Must be killed before the helper gate fires.
+    //   Patch: immediate return 0.
+    { "loadSavedKey_inner",    0x0280d8u, { A64_MOV_W0_0, A64_RET } },
 };
 static constexpr size_t N_GATES = sizeof(GATES) / sizeof(GATES[0]);
 
-// ── License state struct (data segment) ──────────────────────────────────────
-// FILL: confirm offset with Ghidra (.data segment, global written by
-// a successful verifyResponse path)
-static constexpr uintptr_t LICENSE_STATE_OFFSET = 0x1c0a00u;
-static constexpr uintptr_t LICENSE_KEY_OFFSET   = 0x1c0a40u; // stored key string
-static constexpr uintptr_t LICENSE_EXPIRY_OFFSET = 0x1c0a08u; // int64 ms timestamp
+// ── License state struct offsets ──────────────────────────────────────────────
+// FILL: confirm with Ghidra (.data segment, global written by verifyResponse path)
+static constexpr uintptr_t LICENSE_STATE_OFFSET  = 0x1c0a00u;
+static constexpr uintptr_t LICENSE_KEY_OFFSET    = 0x1c0a40u;
+static constexpr uintptr_t LICENSE_EXPIRY_OFFSET = 0x1c0a08u;
 
 static void write_license_state(uintptr_t base) {
     long long now_ms  = (long long)time(nullptr) * 1000LL;
@@ -163,7 +158,7 @@ static void write_license_state(uintptr_t base) {
         mprotect(reinterpret_cast<void*>(pg), pg_size * 2, PROT_READ);
     }
 
-    // ── stored key string (copy captured key so UI shows it correctly) ──
+    // ── stored key string ──
     {
         uintptr_t addr = base + LICENSE_KEY_OFFSET;
         uintptr_t pg   = addr & ~(uintptr_t)(pg_size - 1);
@@ -257,7 +252,10 @@ static void* wait_and_patch(void*) {
         base = find_base();
     }
     if (!base) { LOGE("timed out"); return nullptr; }
-    usleep(50000);
+    // Small settle delay to let libmodcore JNI_OnLoad complete before we
+    // patch storeLoad/storeSave — but patch them BEFORE the render thread
+    // starts its async license re-validation walk.
+    usleep(20000);
     apply_all(base);
     return nullptr;
 }
@@ -266,7 +264,7 @@ static void* wait_and_patch(void*) {
 extern "C" JNIEXPORT jint JNICALL
 JNI_OnLoad(JavaVM* /*vm*/, void* /*reserved*/) {
     LOGI("libpatch JNI_OnLoad");
-    build_fake_response(); // pre-build so it's ready if any path reads it
+    build_fake_response();
     uintptr_t base = find_base();
     if (base) {
         apply_all(base);
