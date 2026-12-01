@@ -1,0 +1,56 @@
+# .github/workflows/build.yml
+name: Build libpatch
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    env:
+      NDK_VERSION: "26.3.11579264"
+      ANDROID_API: "26"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends wget unzip cmake ninja-build
+
+      - name: Install Android SDK + NDK
+        run: |
+          SDKROOT=$HOME/android-sdk
+          mkdir -p "$SDKROOT/cmdline-tools"
+          wget -q "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" \
+               -O /tmp/cmdtools.zip
+          unzip -q /tmp/cmdtools.zip -d "$SDKROOT/cmdline-tools"
+          mv "$SDKROOT/cmdline-tools/cmdline-tools" "$SDKROOT/cmdline-tools/latest"
+          export ANDROID_HOME="$SDKROOT"
+          yes | "$SDKROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDKROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
+          echo "ANDROID_HOME=$SDKROOT"                   >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$SDKROOT/ndk/$NDK_VERSION"  >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-$ANDROID_API \
+            -DCMAKE_BUILD_TYPE=Release \
+            -G Ninja
+
+      - name: Build
+        run: cmake --build build --target patch -j$(nproc)
+
+      - name: Upload libpatch.so
+        uses: actions/upload-artifact@v4
+        with:
+          name: libpatch-arm64-v8a
+          path: build/libpatch.so
+          retention-days: 30
