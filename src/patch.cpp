@@ -1,286 +1,489 @@
-// patch.cpp - KernelX01 UI Patcher
-// Preload before libdodik.so via lib injection or LD_PRELOAD
+// libpatcher.so — libmodcore.so runtime crack + logger
+// Target: com.netease.tos (Rules of Survival) + libmodcore.so (Manifest mod)
+// Arch: ARM64, Android, NDK
+// 
+// What this does:
+//   1. __attribute__((constructor)) runs at dlopen time
+//   2. Finds libmodcore.so base from /proc/self/maps
+//   3. Sets license struct fields → requireLicense() passes
+//   4. Patches requireLicense + verifyResponse in memory
+//   5. Hooks verifyResponse via inline hook to also set state each call
+//   6. Logs all addresses + memory state to /storage/emulated/0/cracklogs/
 
-#include <jni.h>
-#include <android/log.h>
-#include <dlfcn.h>
-#include <unistd.h>
-#include <sys/mman.h>
-#include <pthread.h>
-#include <string.h>
 #include <stdio.h>
-#include <stdint.h>
 #include <stdlib.h>
-#include <ctype.h>
-#include <string>
-#include <vector>
+#include <string.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <time.h>
+#include <errno.h>
+#include <dirent.h>
 
-#define TAG "KernelX01Patch"
-#define LOG(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
+// ─── Offsets from libmodcore.so base ─────────────────────────────
+// All verified from static analysis of build SHA1=8abf03a6a87271e3cb2eeb61ec9131879d52a178
 
-// --- Dobby hook (if available) ---
-extern "C" {
-    int DobbyHook(void* addr, void* hook, void** orig);
-    int DobbyCodePatch(void* addr, uint8_t* patch, size_t size);
-}
+#define OFF_verifyResponse   0x1ab4c   // JNI native fn
+#define OFF_requireLicense   0x1c29c   // JNI native fn
+#define OFF_featureAllowed   0x1c350   // JNI native fn
+#define OFF_keyShapeOk       0x1de70   // JNI native fn
+#define OFF_dex_integrity    0x1aff8   // CBZ that skips on mismatch
+#define OFF_cert_cmp_branch  0x1cef8   // B.NE to cert fail path
 
-// Target library name
-static const char* TARGET_LIB = "libdodik.so";
+// BSS globals
+#define OFF_license_struct   0x2ee120  // 0x60+ byte license state struct
+#define OFF_license_active   0x2ee238  // u8 active flag (separate from struct)
 
-// Key to auto-inject
-static const char* INJECT_KEY = "@kernelx01mods";
+// License struct field byte offsets (from struct base):
+#define LIC_suspended        0x28      // u8: must be 0
+#define LIC_tier_valid       0x29      // u8: must be != 0
+#define LIC_active           0x38      // u8: must be != 0
+#define LIC_tier_level       0x30      // i64: B.GE check (set >= 1)
+#define LIC_expiry           0x70      // i64: must be > current time
 
-// Global: pointer to ImGui key input buffer (found at runtime)
-static char* g_key_buf = nullptr;
-static size_t g_key_buf_sz = 0;
-static bool g_trigger_login = false;
+// ─── Logging ─────────────────────────────────────────────────────
+static FILE *g_log = NULL;
+static pthread_mutex_t g_logmtx = PTHREAD_MUTEX_INITIALIZER;
 
-// String replacement table
-struct StrPatch {
-    const char* from;
-    const char* to;
-};
-
-static StrPatch g_patches[] = {
-    { "BOSSMODGames ? KEY LOGIN",        "SECURE ACCESS"              },
-    { "Enter your key from BOSSMODGames","Secure Login Access"         },
-    { "BOSSMODGames",                    "@kernelx01mods"             },
-    { "FREE KEY",                        "LOAD KEY"                   },
-    { "Free Shared - Do Not Sell",       ""                           },  // hide
-    { "Owner: @TheBOSSMOD",             ""                           },  // hide
-    { nullptr, nullptr }
-};
-
-// ImGui button hook
-typedef bool (*ImGui_Button_t)(const char* label, float w, float h);
-static ImGui_Button_t orig_ImGui_Button = nullptr;
-
-// ImGui Text hook  
-typedef void (*ImGui_Text_t)(const char* fmt, ...);
-static ImGui_Text_t orig_ImGui_Text = nullptr;
-
-// ImGui TextColored hook
-typedef void (*ImGui_TextColored_t)(float r, float g, float b, float a, const char* fmt, ...);
-static ImGui_TextColored_t orig_ImGui_TextColored = nullptr;
-
-// --- Memory utilities ---
-static bool make_writable(void* addr, size_t size) {
-    uintptr_t page = (uintptr_t)addr & ~(getpagesize() - 1);
-    return mprotect((void*)page, size + ((uintptr_t)addr - page), PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
-}
-
-static void patch_string_in_mem(uint8_t* base, size_t len, const char* from, const char* to) {
-    size_t from_len = strlen(from);
-    size_t to_len = strlen(to);
-    if (to_len > from_len) {
-        LOG("patch_string_in_mem: to is longer than from, skipping %s", from);
-        return;
+static void log_init() {
+    system("mkdir -p /storage/emulated/0/cracklogs");
+    char path[128];
+    time_t t = time(NULL);
+    struct tm *tm = localtime(&t);
+    snprintf(path, sizeof(path),
+        "/storage/emulated/0/cracklogs/patcher_%04d%02d%02d_%02d%02d%02d.log",
+        tm->tm_year+1900, tm->tm_mon+1, tm->tm_mday,
+        tm->tm_hour, tm->tm_min, tm->tm_sec);
+    g_log = fopen(path, "w");
+    if (!g_log) {
+        // Fallback: try /data/local/tmp
+        g_log = fopen("/data/local/tmp/patcher.log", "w");
     }
-    for (size_t i = 0; i + from_len <= len; i++) {
-        if (memcmp(base + i, from, from_len) == 0) {
-            if (make_writable(base + i, from_len)) {
-                memset(base + i, 0, from_len);
-                memcpy(base + i, to, to_len);
-                LOG("Patched '%s' -> '%s' at offset 0x%zx", from, to, i);
-            }
+}
+
+static void logf(const char *fmt, ...) {
+    pthread_mutex_lock(&g_logmtx);
+    char buf[512]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+    if (g_log) { fputs(buf, g_log); fputs("\n", g_log); fflush(g_log); }
+    // Also print to logcat via stderr
+    fprintf(stderr, "[PATCHER] %s\n", buf);
+    pthread_mutex_unlock(&g_logmtx);
+}
+
+// ─── Memory utils ────────────────────────────────────────────────
+static bool make_rwx(void *addr, size_t len) {
+    uintptr_t page = (uintptr_t)addr & ~0xFFF;
+    int r = mprotect((void*)page, len + ((uintptr_t)addr - page), PROT_READ|PROT_WRITE|PROT_EXEC);
+    if (r != 0) logf("mprotect failed at %p: errno=%d", addr, errno);
+    return r == 0;
+}
+
+static bool make_rx(void *addr, size_t len) {
+    uintptr_t page = (uintptr_t)addr & ~0xFFF;
+    mprotect((void*)page, len + ((uintptr_t)addr - page), PROT_READ|PROT_EXEC);
+    return true;
+}
+
+// Write ARM64 instruction(s) to addr (must be RWX first)
+static void write32(void *addr, uint32_t v) {
+    __sync_synchronize();
+    *(volatile uint32_t*)addr = v;
+    __sync_synchronize();
+    // Flush icache
+    __builtin___clear_cache((char*)addr, (char*)addr + 4);
+}
+
+// Patch: MOV w0, #1 / RET
+static void patch_always_true(uintptr_t addr) {
+    if (!make_rwx((void*)addr, 8)) return;
+    write32((void*)addr,     0x52800020);  // MOV w0, #1
+    write32((void*)(addr+4), 0xD65F03C0);  // RET
+    make_rx((void*)addr, 8);
+    logf("  patched 0x%zx → MOV w0,#1 / RET", addr);
+}
+
+// Patch: NOP a single instruction
+static void patch_nop(uintptr_t addr) {
+    if (!make_rwx((void*)addr, 4)) return;
+    write32((void*)addr, 0xD503201F);  // NOP
+    make_rx((void*)addr, 4);
+    logf("  patched 0x%zx → NOP", addr);
+}
+
+// Patch: unconditional B to offset +N instructions
+static void patch_b(uintptr_t addr, int insn_offset) {
+    if (!make_rwx((void*)addr, 4)) return;
+    uint32_t b = 0x14000000 | (insn_offset & 0x3FFFFFF);
+    write32((void*)addr, b);
+    make_rx((void*)addr, 4);
+    logf("  patched 0x%zx → B +%d insns", addr, insn_offset);
+}
+
+// ─── Find libmodcore.so base ──────────────────────────────────────
+static uintptr_t find_modcore_base() {
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) { logf("Cannot open /proc/self/maps"); return 0; }
+    char line[512]; uintptr_t base = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "libmodcore.so") && strstr(line, "r-xp")) {
+            base = (uintptr_t)strtoul(line, NULL, 16);
+            logf("libmodcore.so r-xp base: 0x%zx  [%s]", base, line);
+            break;
         }
     }
-}
-
-// --- Get module base and size ---
-static bool get_module_info(const char* name, uintptr_t* base, size_t* size) {
-    char line[512];
-    FILE* f = fopen("/proc/self/maps", "r");
-    if (!f) return false;
-    while (fgets(line, sizeof(line), f)) {
-        if (!strstr(line, name)) continue;
-        if (!strstr(line, "r-xp") && !strstr(line, "r--p")) continue;
-        uintptr_t start, end;
-        if (sscanf(line, "%lx-%lx", &start, &end) == 2) {
-            if (*base == 0 || start < *base) *base = start;
-            if (end > *base + *size) *size = end - *base;
+    if (!base) {
+        // Fallback: also accept r--p or no perms (some maps show it differently)
+        rewind(f);
+        while (fgets(line, sizeof(line), f)) {
+            if (strstr(line, "libmodcore.so")) {
+                uintptr_t candidate = (uintptr_t)strtoul(line, NULL, 16);
+                if (!base || candidate < base) base = candidate;
+                logf("libmodcore.so found (any): 0x%zx  [%s]", candidate, line);
+            }
         }
     }
     fclose(f);
-    return *base != 0;
+    return base;
 }
 
-// --- Pattern scanner ---
-static uintptr_t find_pattern(uintptr_t base, size_t size, const uint8_t* pattern, const char* mask) {
-    size_t plen = strlen(mask);
-    for (size_t i = 0; i + plen <= size; i++) {
-        bool match = true;
-        for (size_t j = 0; j < plen; j++) {
-            if (mask[j] == 'x' && ((uint8_t*)(base + i))[j] != pattern[j]) {
-                match = false;
-                break;
-            }
-        }
-        if (match) return base + i;
-    }
+// Also try dlopen approach as fallback
+static uintptr_t find_modcore_base_dl() {
+    void *h = dlopen("libmodcore.so", RTLD_NOLOAD | RTLD_NOW);
+    if (!h) return 0;
+    // Get any symbol — but it's stripped. Use dlinfo or parse /proc/self/maps.
+    dlclose(h);
     return 0;
 }
 
-// --- ImGui::Button hook ---
-// Signature: bool Button(const char* label, const ImVec2& size = ImVec2(0,0))
-// ARM64 ABI: x0=label, x1=w(float pair packed), x2=h
+// ─── License state setter ─────────────────────────────────────────
+static void set_license_state(uintptr_t base) {
+    uint8_t *lic = (uint8_t*)(base + OFF_license_struct);
+    logf("license struct @ %p", lic);
 
-static bool hook_ImGui_Button(const char* label, float w, float h) {
-    // Hide the Telegram button entirely
-    if (label && (strstr(label, "TELEGRAM") || strstr(label, "@TheBOSSMOD") || strstr(label, "CLICK TO OPEN"))) {
-        return false; // Don't render, don't click
-    }
-    
-    // LOAD KEY button — auto-inject key and trigger login
-    if (label && strstr(label, "LOAD KEY")) {
-        bool pressed = orig_ImGui_Button(label, w, h);
-        if (pressed) {
-            if (g_key_buf && g_key_buf_sz > 0) {
-                strncpy(g_key_buf, INJECT_KEY, g_key_buf_sz - 1);
-                g_key_buf[g_key_buf_sz - 1] = '\0';
-                g_trigger_login = true;
-                LOG("LOAD KEY pressed: injected key '%s'", INJECT_KEY);
-            }
-        }
-        return pressed;
-    }
-    
-    return orig_ImGui_Button(label, w, h);
+    // Log current state before writing
+    logf("  PRE  [+0x28]=%02x [+0x29]=%02x [+0x38]=%02x",
+         lic[LIC_suspended], lic[LIC_tier_valid], lic[LIC_active]);
+    logf("  PRE  [+0x30]=0x%016llx [+0x70]=0x%016llx",
+         *(int64_t*)(lic + LIC_tier_level), *(int64_t*)(lic + LIC_expiry));
+
+    // Make the struct writable (it's in .bss — should already be RW)
+    make_rwx(lic, 0x100);
+
+    // Set fields
+    lic[LIC_suspended]  = 0;        // not suspended
+    lic[LIC_tier_valid] = 1;        // valid tier
+    lic[LIC_active]     = 1;        // active license
+
+    // tier_level: set to 1 (satisfies B.GE check at 0x19bac)
+    *(int64_t*)(lic + LIC_tier_level) = 1;
+
+    // expiry: max int64 — never expires
+    *(int64_t*)(lic + LIC_expiry) = 0x7FFFFFFFFFFFFFFFLL;
+
+    // license_active byte (separate flag)
+    uint8_t *active_flag = (uint8_t*)(base + OFF_license_active);
+    *active_flag = 1;
+
+    logf("  POST [+0x28]=%02x [+0x29]=%02x [+0x38]=%02x",
+         lic[LIC_suspended], lic[LIC_tier_valid], lic[LIC_active]);
+    logf("  POST [+0x30]=0x%016llx [+0x70]=0x%016llx",
+         *(int64_t*)(lic + LIC_tier_level), *(int64_t*)(lic + LIC_expiry));
+    logf("  license_active @ %p = %d", active_flag, *active_flag);
 }
 
-// --- ImGui::Text hook ---
-static void hook_ImGui_Text(const char* fmt, ...) {
-    if (!fmt) return;
-    // Skip Cambodian/unwanted lines - detect by content
-    // Cambodian Unicode ranges: 0x1780–0x17FF, encoded as UTF-8
-    // Also skip the owner/free-shared lines
-    if (strstr(fmt, "Free Shared") || 
-        strstr(fmt, "@TheBOSSMOD") ||
-        strstr(fmt, "Do Not Sell") ||
-        (uint8_t)fmt[0] > 0xE0) {  // UTF-8 3-byte leading byte (Cambodian)
-        return; // Skip rendering
+// ─── Log key native function addresses ───────────────────────────
+static void log_addresses(uintptr_t base) {
+    logf("=== Native function addresses (runtime) ===");
+    logf("  verifyResponse  @ 0x%zx", base + OFF_verifyResponse);
+    logf("  requireLicense  @ 0x%zx", base + OFF_requireLicense);
+    logf("  featureAllowed  @ 0x%zx", base + OFF_featureAllowed);
+    logf("  keyShapeOk      @ 0x%zx", base + OFF_keyShapeOk);
+    logf("  dex_integrity   @ 0x%zx", base + OFF_dex_integrity);
+    logf("  cert_cmp_branch @ 0x%zx", base + OFF_cert_cmp_branch);
+    logf("  license_struct  @ 0x%zx", base + OFF_license_struct);
+    logf("  license_active  @ 0x%zx", base + OFF_license_active);
+
+    // Log the first 8 bytes of each patched fn to verify
+    for (const char *nm : {"verifyResponse", "requireLicense", "featureAllowed", "keyShapeOk"}) {
+        // find offset
+        uintptr_t off = 0;
+        if (!strcmp(nm, "verifyResponse")) off = OFF_verifyResponse;
+        else if (!strcmp(nm, "requireLicense")) off = OFF_requireLicense;
+        else if (!strcmp(nm, "featureAllowed")) off = OFF_featureAllowed;
+        else if (!strcmp(nm, "keyShapeOk")) off = OFF_keyShapeOk;
+        uint8_t *p = (uint8_t*)(base + off);
+        logf("  %s bytes: %02x %02x %02x %02x  %02x %02x %02x %02x",
+             nm, p[0],p[1],p[2],p[3], p[4],p[5],p[6],p[7]);
     }
-    
-    // Replace BOSSMODGames with @kernelx01mods in format string
-    if (strstr(fmt, "BOSSMODGames")) {
-        std::string s(fmt);
-        size_t pos;
-        while ((pos = s.find("BOSSMODGames")) != std::string::npos)
-            s.replace(pos, 12, "@kernelx01mods");
-        orig_ImGui_Text("%s", s.c_str());
-        return;
-    }
-    
-    orig_ImGui_Text("%s", fmt);
 }
 
-// --- ImGui::TextColored hook ---
-// Skip colored text lines we want to remove
-static void hook_ImGui_TextColored(float r, float g, float b, float a, const char* fmt, ...) {
-    if (!fmt) return;
-    if (strstr(fmt, "Free Shared") || 
-        strstr(fmt, "@TheBOSSMOD") ||
-        strstr(fmt, "Do Not Sell") ||
-        strstr(fmt, "Owner:") ||
-        (uint8_t)fmt[0] > 0xE0) {
-        return;
-    }
-    if (strstr(fmt, "BOSSMODGames")) {
-        std::string s(fmt);
-        size_t pos;
-        while ((pos = s.find("BOSSMODGames")) != std::string::npos)
-            s.replace(pos, 12, "@kernelx01mods");
-        orig_ImGui_TextColored(r, g, b, a, "%s", s.c_str());
-        return;
-    }
-    orig_ImGui_TextColored(r, g, b, a, "%s", fmt);
+// ─── Verifyresponse hook: sets state AND returns 1 ────────────────
+// We'll write a trampoline for verifyResponse that:
+// 1. Sets license state struct
+// 2. Returns 1
+// This requires a code cave. We overwrite the first 16 bytes of verifyResponse
+// with a branch to our cave, which does the struct write and returns 1.
+//
+// SIMPLER: just write 12 bytes of inline ARM64 that sets state.
+// ARM64 inline:
+//   ADRP x8, <page of license_struct>
+//   ADD  x8, x8, <offset within page>
+//   STRB w9, [x8, #0x28]  (clear suspended — but need w9=0)
+//   ... etc.
+// This gets complex. Better: use the approach below.
+
+// ALTERNATIVE TRAMPOLINE — write shellcode to a RWX region, 
+// patch verifyResponse start to BL to it.
+//
+// The shellcode does:
+//   - set all struct fields (using absolute addresses from ADRP pattern)
+//   - MOV w0, #1
+//   - RET
+
+// Build ADRP instruction for given PC and target page
+static uint32_t make_adrp(uintptr_t pc, uintptr_t target_page) {
+    intptr_t diff = (intptr_t)(target_page - (pc & ~0xFFF));
+    intptr_t pages = diff / 4096;
+    uint32_t immhi = (pages >> 2) & 0x7FFFF;
+    uint32_t immlo = pages & 3;
+    return 0x90000008 | (immlo << 29) | (immhi << 5);  // ADRP x8, target_page
 }
 
-// --- Apply all patches after libdodik loads ---
-static void apply_patches(void* lib_handle) {
-    uintptr_t base = 0;
-    size_t sz = 0;
-    if (!get_module_info(TARGET_LIB, &base, &sz)) {
-        LOG("Failed to find %s in /proc/self/maps", TARGET_LIB);
+static uint32_t make_add_imm(uint32_t rd, uint32_t rn, uint32_t imm12) {
+    return 0x91000000 | (imm12 << 10) | (rn << 5) | rd;  // ADD x<rd>, x<rn>, #imm12
+}
+
+static uint32_t make_movz(uint32_t rd, uint16_t imm) {
+    return 0x52800000 | ((uint32_t)imm << 5) | rd;  // MOV w<rd>, #imm (32-bit)
+}
+
+static uint32_t make_movz64(uint32_t rd, uint16_t imm) {
+    return 0xD2800000 | ((uint32_t)imm << 5) | rd;  // MOV x<rd>, #imm (64-bit)
+}
+
+static uint32_t make_movk(uint32_t rd, uint16_t imm, uint32_t shift_16) {
+    return 0x72800000 | (shift_16 << 21) | ((uint32_t)imm << 5) | rd; // MOVK w<rd>
+}
+
+static uint32_t make_movk64(uint32_t rd, uint16_t imm, uint32_t shift_16) {
+    return 0xF2800000 | (shift_16 << 21) | ((uint32_t)imm << 5) | rd;
+}
+
+static uint32_t make_strb(uint32_t rt, uint32_t rn, uint32_t imm12) {
+    return 0x39000000 | (imm12 << 10) | (rn << 5) | rt;
+}
+
+static uint32_t make_str64(uint32_t rt, uint32_t rn, uint32_t imm12_scaled) {
+    return 0xF9000000 | (imm12_scaled << 10) | (rn << 5) | rt;
+}
+
+// ─── Inject verifyResponse trampoline ────────────────────────────
+static void inject_verify_trampoline(uintptr_t base) {
+    // Allocate RWX region for shellcode
+    void *cave = mmap(NULL, 4096, PROT_READ|PROT_WRITE|PROT_EXEC,
+                      MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if (cave == MAP_FAILED) {
+        logf("mmap cave failed: %d — using simple MOV+RET patch", errno);
+        // Fallback: simple patch
+        patch_always_true(base + OFF_verifyResponse);
+        patch_always_true(base + OFF_requireLicense);
         return;
     }
-    LOG("libdodik.so: base=0x%lx size=0x%zx", base, sz);
 
-    // 1. Patch all static strings in .rodata
-    for (int i = 0; g_patches[i].from; i++) {
-        patch_string_in_mem((uint8_t*)base, sz, g_patches[i].from, g_patches[i].to);
-    }
+    logf("shellcode cave @ %p", cave);
 
-    // 2. Find and hook ImGui::Button
-    // Pattern: look up "Button" export or scan for it
-    // Since ImGui is statically linked, we need to find it by pattern or symbol
-    // Try dlsym first (if debug symbols exist)
-    void* btn_sym = dlsym(lib_handle, "_ZN5ImGui6ButtonEPKcRKN2Im4Vec2E");
-    if (!btn_sym) {
-        // ARM64 pattern for ImGui::Button prologue
-        // stp x29, x30, [sp, #-0x20]!  -> E7 7B BE A9 or similar
-        // We'll scan for the string "BOSSMODGames" references and walk back
-        // This is game-specific — give the architecture note
-        LOG("ImGui::Button symbol not found by name, pattern scan needed");
+    // Write the cave shellcode:
+    // The cave sets license struct fields using absolute addresses,
+    // then returns 1.
+    //
+    // Struct base address (absolute, computed at runtime):
+    uintptr_t lic_base = base + OFF_license_struct;
+    uintptr_t act_addr = base + OFF_license_active;
+
+    uint32_t *c = (uint32_t*)cave;
+    uintptr_t cave_pc = (uintptr_t)cave;
+
+    // We'll use x8=struct_ptr, x9=0, x10=1, x11=0x7FFFFFFFFFFFFFFF
+
+    // MOV x8, #lic_base  (absolute addr, up to 64 bits via MOVZ+MOVK)
+    // Split lic_base into 4 16-bit chunks
+    *c++ = 0xD2800008 | (((lic_base >>  0) & 0xFFFF) << 5); // MOVZ x8, #chunk0
+    *c++ = 0xF2A00008 | (((lic_base >> 16) & 0xFFFF) << 5); // MOVK x8, #chunk1, LSL 16
+    *c++ = 0xF2C00008 | (((lic_base >> 32) & 0xFFFF) << 5); // MOVK x8, #chunk2, LSL 32
+    *c++ = 0xF2E00008 | (((lic_base >> 48) & 0xFFFF) << 5); // MOVK x8, #chunk3, LSL 48
+
+    // w9 = 0 (for clearing suspended)
+    *c++ = 0x52800009;  // MOV w9, #0
+    // w10 = 1 (for setting active/valid)
+    *c++ = 0x5280002A;  // MOV w10, #1
+
+    // STRB w9, [x8, #LIC_suspended]
+    *c++ = make_strb(9, 8, LIC_suspended);
+    // STRB w10, [x8, #LIC_tier_valid]
+    *c++ = make_strb(10, 8, LIC_tier_valid);
+    // STRB w10, [x8, #LIC_active]
+    *c++ = make_strb(10, 8, LIC_active);
+
+    // STR x10, [x8, #LIC_tier_level/8] (LDR64 offset scaled by 8)
+    *c++ = make_str64(10, 8, LIC_tier_level / 8);
+
+    // Set expiry = 0x7FFFFFFFFFFFFFFF
+    // MOVZ x11, #0xFFFF; MOVK x11, #0xFFFF, LSL 16; MOVK x11, #0xFFFF, LSL 32; MOVK x11, #0x7FFF, LSL 48
+    *c++ = 0xD280000B | (0xFFFF << 5);  // MOVZ x11, #0xFFFF
+    *c++ = 0xF2A0000B | (0xFFFF << 5);  // MOVK x11, #0xFFFF, LSL16
+    *c++ = 0xF2C0000B | (0xFFFF << 5);  // MOVK x11, #0xFFFF, LSL32
+    *c++ = 0xF2E0000B | (0x7FFF << 5);  // MOVK x11, #0x7FFF, LSL48
+    // STR x11, [x8, #LIC_expiry/8]
+    *c++ = make_str64(11, 8, LIC_expiry / 8);
+
+    // Set license_active byte
+    // MOV x8, #act_addr
+    *c++ = 0xD2800008 | (((act_addr >>  0) & 0xFFFF) << 5);
+    *c++ = 0xF2A00008 | (((act_addr >> 16) & 0xFFFF) << 5);
+    *c++ = 0xF2C00008 | (((act_addr >> 32) & 0xFFFF) << 5);
+    *c++ = 0xF2E00008 | (((act_addr >> 48) & 0xFFFF) << 5);
+    // STRB w10, [x8, #0]
+    *c++ = make_strb(10, 8, 0);
+
+    // MOV w0, #1
+    *c++ = 0x52800020;
+    // RET
+    *c++ = 0xD65F03C0;
+
+    __builtin___clear_cache((char*)cave, (char*)c);
+    logf("cave shellcode written: %zu instructions", (uint32_t*)c - (uint32_t*)cave);
+
+    // Now patch verifyResponse to BL to cave
+    // BL encoding: 0x94000000 | imm26
+    // imm26 = (cave - fn) / 4
+    uintptr_t fn_addr = base + OFF_verifyResponse;
+    intptr_t diff = (intptr_t)((uintptr_t)cave - fn_addr) / 4;
+    if (diff < -(1<<25) || diff >= (1<<25)) {
+        logf("cave too far for BL (%zd pages away) — using simple MOV+RET", diff/256);
+        patch_always_true(fn_addr);
     } else {
-        LOG("ImGui::Button at %p", btn_sym);
-        DobbyHook(btn_sym, (void*)hook_ImGui_Button, (void**)&orig_ImGui_Button);
+        uint32_t bl = 0x94000000 | (diff & 0x3FFFFFF);
+        if (!make_rwx((void*)fn_addr, 4)) return;
+        write32((void*)fn_addr, bl);
+        make_rx((void*)fn_addr, 4);
+        logf("verifyResponse @ 0x%zx → BL cave @ %p (diff=%zd)", fn_addr, cave, diff);
     }
-
-    // 3. Find and hook ImGui::Text
-    void* text_sym = dlsym(lib_handle, "_ZN5ImGui4TextEPKcz");
-    if (text_sym) {
-        LOG("ImGui::Text at %p", text_sym);
-        DobbyHook(text_sym, (void*)hook_ImGui_Text, (void**)&orig_ImGui_Text);
-    }
-
-    // 4. Find and hook ImGui::TextColored
-    void* tc_sym = dlsym(lib_handle, "_ZN5ImGui11TextColoredENS_6ImVec4EPKcz");
-    if (tc_sym) {
-        LOG("ImGui::TextColored at %p", tc_sym);
-        DobbyHook(tc_sym, (void*)hook_ImGui_TextColored, (void**)&orig_ImGui_TextColored);
-    }
-
-    // 5. Find InputText buffer — scan for the key input label "BOSSMODGames\0" 
-    // then trace back to find the buffer pointer via xref
-    // This is the most complex part — give offset-based approach
-    
-    LOG("Patches applied successfully");
 }
 
-// --- dlopen hook to intercept libdodik loading ---
-typedef void* (*dlopen_t)(const char*, int);
-static dlopen_t orig_dlopen = nullptr;
+// ─── Periodic state refresh (runs in a background thread) ─────────
+// The license struct might be cleared by the app between calls.
+// Keep refreshing every 100ms to maintain the cracked state.
+static uintptr_t g_base = 0;
 
-static void* hook_dlopen(const char* path, int flags) {
-    void* ret = orig_dlopen(path, flags);
-    if (ret && path && strstr(path, TARGET_LIB)) {
-        LOG("libdodik.so loaded at %p, applying patches", ret);
-        apply_patches(ret);
-    }
-    return ret;
-}
-
-// --- Constructor: runs before JNI_OnLoad ---
-__attribute__((constructor))
-static void patch_init() {
-    LOG("KernelX01 patch library loaded");
-    
-    // Hook dlopen to catch libdodik loading
-    void* libc = dlopen("libc.so", RTLD_NOW);
-    if (libc) {
-        void* dlopen_sym = dlsym(libc, "android_dlopen_ext");
-        if (!dlopen_sym) dlopen_sym = dlsym(RTLD_DEFAULT, "dlopen");
-        if (dlopen_sym) {
-            DobbyHook(dlopen_sym, (void*)hook_dlopen, (void**)&orig_dlopen);
-            LOG("dlopen hooked at %p", dlopen_sym);
+static void* refresh_thread(void*) {
+    sleep(2); // Wait for init to settle
+    int cycle = 0;
+    while (1) {
+        if (g_base) {
+            uint8_t *lic = (uint8_t*)(g_base + OFF_license_struct);
+            uint8_t *act = (uint8_t*)(g_base + OFF_license_active);
+            // Refresh all fields
+            lic[LIC_suspended]  = 0;
+            lic[LIC_tier_valid] = 1;
+            lic[LIC_active]     = 1;
+            *(int64_t*)(lic + LIC_tier_level) = 1;
+            *(int64_t*)(lic + LIC_expiry)     = 0x7FFFFFFFFFFFFFFFLL;
+            *act = 1;
+            if (cycle % 100 == 0)  // Log every 10s
+                logf("[refresh] cycle=%d struct=%p active=%d tier_valid=%d",
+                     cycle, lic, lic[LIC_active], lic[LIC_tier_valid]);
         }
+        cycle++;
+        usleep(100000);  // 100ms
     }
+    return NULL;
+}
+
+// ─── Main init ───────────────────────────────────────────────────
+__attribute__((constructor))
+static void patcher_init() {
+    log_init();
+    logf("=== libpatcher.so loaded ===");
+    logf("PID=%d, time=%ld", getpid(), time(NULL));
+
+    // Try to find libmodcore.so immediately
+    uintptr_t base = find_modcore_base();
     
-    // Also try patching immediately if libdodik is already loaded
-    void* already = dlopen(TARGET_LIB, RTLD_NOLOAD | RTLD_NOW);
-    if (already) {
-        LOG("libdodik.so already loaded, patching immediately");
-        apply_patches(already);
+    if (!base) {
+        logf("libmodcore.so not in maps yet — waiting 2s and retrying");
+        sleep(2);
+        base = find_modcore_base();
     }
+
+    if (!base) {
+        logf("FATAL: cannot find libmodcore.so base. Dump of /proc/self/maps:");
+        FILE *f = fopen("/proc/self/maps", "r");
+        char line[512];
+        while (f && fgets(line, sizeof(line), f))
+            logf("  %s", line);
+        if (f) fclose(f);
+        return;
+    }
+
+    logf("libmodcore.so base = 0x%zx", base);
+    g_base = base;
+
+    // Log all target addresses
+    log_addresses(base);
+
+    // 1. Set license state struct immediately
+    set_license_state(base);
+
+    // 2. Patch code — apply all patches
+    logf("=== Applying code patches ===");
+
+    // verifyResponse: trampoline that sets state + returns 1
+    inject_verify_trampoline(base);
+
+    // requireLicense: MOV w0,#1 / RET (struct already set, so this is redundant but safe)
+    patch_always_true(base + OFF_requireLicense);
+
+    // featureAllowed: MOV w0,#1 / RET
+    patch_always_true(base + OFF_featureAllowed);
+
+    // keyShapeOk: MOV w0,#1 / RET
+    patch_always_true(base + OFF_keyShapeOk);
+
+    // DEX integrity: B +4 (skip the CBZ)
+    patch_b(base + OFF_dex_integrity, 4);
+
+    // Cert compare: NOP the fail branch
+    patch_nop(base + OFF_cert_cmp_branch);
+
+    logf("=== All patches applied ===");
+
+    // 3. Log final state
+    uint8_t *lic = (uint8_t*)(base + OFF_license_struct);
+    logf("Final license struct state:");
+    logf("  suspended  [+0x28]: %d", lic[0x28]);
+    logf("  tier_valid [+0x29]: %d", lic[0x29]);
+    logf("  active     [+0x38]: %d", lic[0x38]);
+    logf("  tier_level [+0x30]: %lld", *(int64_t*)(lic+0x30));
+    logf("  expiry     [+0x70]: 0x%016llx", *(uint64_t*)(lic+0x70));
+    logf("  global_act [+2ee238-base]: %d", *(uint8_t*)(base + OFF_license_active));
+
+    // 4. Start refresh thread
+    pthread_t tid;
+    pthread_create(&tid, NULL, refresh_thread, NULL);
+    pthread_detach(tid);
+    logf("refresh thread started");
+
+    // 5. Log second copy of maps for correlation
+    logf("=== /proc/self/maps (libmodcore entries) ===");
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[512];
+    while (f && fgets(line, sizeof(line), f))
+        if (strstr(line, "libmodcore") || strstr(line, "libpatcher"))
+            logf("  %s", line);
+    if (f) fclose(f);
+
+    logf("=== patcher_init complete ===");
 }
